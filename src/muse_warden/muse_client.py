@@ -1,0 +1,344 @@
+"""Thin isolated wrapper around muse.ai HTTPS endpoints + muse_cli.Gateway."""
+
+from __future__ import annotations
+
+import email.utils
+import time
+from typing import Any
+
+from curl_cffi import requests as rq
+from muse_cli import cli as muse_cli_ops
+from muse_cli.gateway import Gateway, GatewayError, _hatch_headers
+
+from .crypto import sanitize_error
+
+
+class MuseClientError(RuntimeError):
+    """Base error for Muse protocol interactions."""
+
+
+class CookieExpiredError(MuseClientError):
+    """HTTP 401/403 on cookie-authenticated muse.ai endpoints."""
+
+
+class BearerRejectedError(MuseClientError):
+    """HTTP 401/403 on Bearer-authenticated endpoints (cached access_token may be stale)."""
+
+
+class RateLimitError(MuseClientError):
+    """HTTP 429 rate limit with optional Retry-After seconds."""
+
+    def __init__(self, message: str, retry_after_sec: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_sec = retry_after_sec
+
+
+class VmSleepingError(MuseClientError):
+    """VM is sleeping / unavailable and requires /api/hatch/vm/wake."""
+
+
+class TransientGatewayError(MuseClientError):
+    """Retryable network, timeout, 5xx, or Noise handshake error."""
+
+
+class GatewayTimeoutError(TransientGatewayError):
+    """Timeout during Gateway WebSocket connect or vm.health (may indicate sleeping VM or outage)."""
+
+
+class GatewayWakeNeededError(TransientGatewayError):
+    """WebSocket upgrade refused with 502/503/504 indicating hibernated/restarting VM."""
+
+
+def parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    val = header_value.strip()
+    if not val:
+        return None
+    try:
+        secs = float(val)
+        return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+class MuseClient:
+    """Stateless per-call wrapper around muse.ai HTTPS + muse_cli.Gateway."""
+
+    def __init__(
+        self,
+        http_timeout_sec: float = 15.0,
+        gateway_timeout_sec: float = 20.0,
+        proxy_url: str = "",
+    ) -> None:
+        self.http_timeout_sec = http_timeout_sec
+        self.gateway_timeout_sec = gateway_timeout_sec
+        self.proxy_url = proxy_url.strip()
+
+    def _session_kwargs(self) -> dict[str, Any]:
+        kw: dict[str, Any] = {"impersonate": "chrome"}
+        if self.proxy_url:
+            kw["proxies"] = {"http": self.proxy_url, "https": self.proxy_url}
+        return kw
+
+    @staticmethod
+    def _raise_for_http_error(endpoint: str, resp: Any, bearer_auth: bool = False) -> None:
+        status = int(resp.status_code)
+        body_preview = sanitize_error(getattr(resp, "text", "") or "", max_len=140)
+        if status in (401, 403):
+            if bearer_auth:
+                raise BearerRejectedError(f"{endpoint} HTTP {status}: {body_preview}")
+            raise CookieExpiredError(f"{endpoint} HTTP {status}: {body_preview}")
+        if status == 429:
+            retry_after = parse_retry_after(
+                resp.headers.get("Retry-After") if getattr(resp, "headers", None) else None
+            )
+            raise RateLimitError(
+                f"{endpoint} HTTP 429 rate limited",
+                retry_after_sec=retry_after,
+            )
+        raise TransientGatewayError(f"{endpoint} HTTP {status}: {body_preview}")
+
+    def _post_json(
+        self,
+        url: str,
+        endpoint: str,
+        cookies: str,
+        access_token: str | None = None,
+        json_body: dict[str, Any] | None = None,
+        raw_data: bytes | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        headers = _hatch_headers(cookies, access_token)
+        try:
+            with rq.Session(**self._session_kwargs()) as session:
+                kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "timeout": self.http_timeout_sec,
+                }
+                if json_body is not None:
+                    kwargs["json"] = json_body
+                elif raw_data is not None:
+                    kwargs["data"] = raw_data
+                resp = session.post(url, **kwargs)
+        except Exception as exc:
+            raise TransientGatewayError(f"{endpoint} request error: {sanitize_error(str(exc))}") from exc
+
+        if resp.status_code != 200:
+            self._raise_for_http_error(endpoint, resp, bearer_auth=(access_token is not None))
+        try:
+            data = resp.json() if resp.text else {}
+        except ValueError as exc:
+            raise TransientGatewayError(f"{endpoint} returned non-JSON") from exc
+        if not isinstance(data, dict):
+            raise TransientGatewayError(f"{endpoint} unexpected payload type")
+        return resp.status_code, data
+
+    def fetch_access_token(self, cookies: str) -> str:
+        _, data = self._post_json(
+            "https://muse.ai/api/auth/check",
+            "auth/check",
+            cookies=cookies,
+            raw_data=b"",
+        )
+        token = data.get("access_token")
+        if not token:
+            raise CookieExpiredError("auth/check missing access_token")
+        return str(token)
+
+    def fetch_session_info(self, cookies: str) -> dict[str, Any]:
+        headers = _hatch_headers(cookies)
+        try:
+            with rq.Session(**self._session_kwargs()) as session:
+                resp = session.get(
+                    "https://muse.ai/api/session",
+                    headers=headers,
+                    timeout=self.http_timeout_sec,
+                )
+        except Exception as exc:
+            raise TransientGatewayError(f"api/session request error: {sanitize_error(str(exc))}") from exc
+
+        if resp.status_code != 200:
+            self._raise_for_http_error("api/session", resp)
+        try:
+            info = resp.json()
+        except ValueError as exc:
+            raise TransientGatewayError("api/session returned non-JSON") from exc
+        if not isinstance(info, dict):
+            raise TransientGatewayError("api/session unexpected payload type")
+        if "vm_id" not in info or not info.get("vm_id"):
+            status_val = str(info.get("status", "")).lower()
+            if status_val == "unavailable" or "vm_resolution_issue" in info:
+                raise VmSleepingError(f"VM unavailable ({status_val or 'unavailable'})")
+            raise TransientGatewayError(
+                f"api/session missing vm_id: {sanitize_error(str(info), max_len=120)}"
+            )
+        return info
+
+    def fetch_hatch_token(self, cookies: str, access_token: str, vm_id: str) -> str:
+        _, data = self._post_json(
+            "https://muse.ai/api/hatch/token",
+            "hatch/token",
+            cookies=cookies,
+            access_token=access_token,
+            json_body={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
+        )
+        token = data.get("token")
+        if not token:
+            raise TransientGatewayError("hatch/token missing token")
+        return str(token)
+
+    def wake_vm(
+        self,
+        cookies: str,
+        access_token: str,
+        vm_id: str,
+        retry_count: int = 0,
+    ) -> dict[str, Any]:
+        # Always pass Bearer access_token in header, matching muse_cli.cli.cmd_wake.
+        _, data = self._post_json(
+            "https://muse.ai/api/hatch/vm/wake",
+            "hatch/vm/wake",
+            cookies=cookies,
+            access_token=access_token,
+            json_body={"vm_id": vm_id, "retry_count": retry_count},
+        )
+        return data
+
+    def _connect_gateway(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+    ) -> Gateway:
+        try:
+            return Gateway(
+                cookies,
+                vm_id=vm_id,
+                access_token=access_token,
+                hatch_token=hatch_token,
+            )
+        except TimeoutError as exc:
+            raise GatewayTimeoutError(f"Gateway connect timeout: {exc}") from exc
+        except GatewayError as exc:
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+        except Exception as exc:
+            msg = str(exc)
+            low = msg.lower()
+            if "401" in msg or "403" in msg:
+                raise TransientGatewayError(f"Gateway upgrade rejected: {sanitize_error(msg)}") from exc
+            if (
+                "refused websocket upgrade: 502" in low
+                or "refused websocket upgrade: 503" in low
+                or "refused websocket upgrade: 504" in low
+            ):
+                raise GatewayWakeNeededError(
+                    f"Gateway connect refused (VM likely sleeping): {sanitize_error(msg)}"
+                ) from exc
+            raise TransientGatewayError(f"Gateway connect failed: {sanitize_error(msg)}") from exc
+
+    def probe_gateway(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        fetch_identity: bool = False,
+    ) -> dict[str, Any]:
+        gw = self._connect_gateway(cookies, vm_id, access_token, hatch_token)
+
+        try:
+            health = gw.call_json("chat.unread_count", timeout=self.gateway_timeout_sec)
+            ident = None
+            if fetch_identity:
+                try:
+                    ident = gw.call_json("identity", timeout=self.gateway_timeout_sec)
+                except Exception:
+                    ident = None
+            return {"health": health, "identity": ident}
+        except TimeoutError as exc:
+            raise GatewayTimeoutError(f"chat.unread_count timeout: {exc}") from exc
+        except GatewayError as exc:
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+        except Exception as exc:
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+        finally:
+            gw.close()
+
+    def list_sessions_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+    ) -> list[dict[str, Any]]:
+        gw = self._connect_gateway(cookies, vm_id, access_token, hatch_token)
+        try:
+            res = gw.call_json("sessions.list", timeout=self.gateway_timeout_sec)
+            return list(res.get("sessions", []))
+        finally:
+            gw.close()
+
+    def send_chat_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        node_id: str,
+        access_token: str,
+        hatch_token: str,
+        text: str,
+        session_id: str | None = None,
+        wait_timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Execute sequential chat.stream + chat.history reply polling (single Noise consumer)."""
+        gw = self._connect_gateway(cookies, vm_id, access_token, hatch_token)
+        try:
+            scope = {"session_id": session_id} if session_id else {}
+            history = gw.call_json(
+                "chat.history",
+                body={"limit": 1, **scope},
+                timeout=self.gateway_timeout_sec,
+            )
+            baseline = max(
+                (e.get("seq") or 0 for e in history.get("chat_events", [])),
+                default=0,
+            )
+            params: dict[str, Any] = {
+                "items": [{"type": "text", "text": text}],
+                "node_id": node_id,
+                "capabilities": {},
+            }
+            if session_id:
+                params["session_id"] = session_id
+            gw._open("chat.stream", body=params)
+
+            deadline = time.monotonic() + wait_timeout
+            while time.monotonic() < deadline:
+                try:
+                    h = gw.call_json(
+                        "chat.history",
+                        body={"limit": 10, **scope},
+                        timeout=self.gateway_timeout_sec,
+                    )
+                except (GatewayError, TimeoutError):
+                    time.sleep(1.0)
+                    continue
+                evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
+                for ev in evs:
+                    if muse_cli_ops.is_reply(ev, baseline):
+                        formatted = muse_cli_ops.fmt_event(ev)
+                        return {
+                            "seq": formatted.get("seq"),
+                            "text": formatted.get("text") or "",
+                            "resources": muse_cli_ops.event_resources(ev),
+                            "raw": ev,
+                        }
+                time.sleep(1.0)
+            raise TimeoutError(f"No assistant reply within {wait_timeout:.0f}s")
+        finally:
+            gw.close()

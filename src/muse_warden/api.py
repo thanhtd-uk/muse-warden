@@ -1,0 +1,216 @@
+"""FastAPI application factory, lifespan wiring, Admin REST API, SSE, and /healthz."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .alerts import AlertNotifier
+from .auth import AdminAuthMiddleware, JwksFetcher
+from .config import Settings
+from .cookies import CookieParseError
+from .crypto import SecretBox
+from .db import Database
+from .models import (
+    AccountCreate,
+    AccountEventPublic,
+    AccountPublic,
+    AccountUpdate,
+    BulkImportRequest,
+    BulkImportResult,
+    CookieUpdate,
+    SystemStatusPublic,
+    WakeAllStatusPublic,
+)
+from .muse_client import CookieExpiredError, MuseClient, RateLimitError, TransientGatewayError
+from .scheduler import ProbeScheduler
+from .service import AccountNotFoundError, MuseAccountService
+from .sse import EventBroker
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    client_override: MuseClient | None = None,
+    jwks_fetcher: JwksFetcher | None = None,
+    enable_scheduler: bool = True,
+) -> FastAPI:
+    cfg = settings or Settings()
+    db = Database(
+        cfg.warden_db_path,
+        retention_per_account=cfg.warden_event_retention_per_account,
+        retention_days=cfg.warden_event_retention_days,
+    )
+    box = SecretBox(cfg.warden_master_key)
+    client = client_override or MuseClient(
+        http_timeout_sec=cfg.warden_http_timeout_sec,
+        gateway_timeout_sec=cfg.warden_gateway_timeout_sec,
+        proxy_url=cfg.warden_proxy_url,
+    )
+    alerts = AlertNotifier(
+        webhook_url=cfg.warden_alert_webhook_url,
+        provider=cfg.warden_alert_provider,
+        telegram_chat_id=cfg.warden_alert_telegram_chat_id,
+        public_url=cfg.warden_public_url,
+    )
+    broker = EventBroker()
+    service = MuseAccountService(
+        settings=cfg,
+        db=db,
+        secret_box=box,
+        client=client,
+        alerts=alerts,
+        broker=broker,
+    )
+    scheduler = ProbeScheduler(service=service)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if enable_scheduler:
+            scheduler.start()
+        try:
+            yield
+        finally:
+            if enable_scheduler:
+                await scheduler.stop()
+            await service.shutdown()
+            db.close()
+
+    app = FastAPI(title="muse-warden", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.db = db
+    app.state.service = service
+    app.state.scheduler = scheduler
+    app.state.broker = broker
+
+    app.add_middleware(AdminAuthMiddleware, settings=cfg, jwks_fetcher=jwks_fetcher)
+
+    if _STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    @app.get("/healthz", response_class=PlainTextResponse)
+    async def healthz() -> str:
+        return "ok"
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(str(_STATIC_DIR / "index.html"))
+
+    @app.get("/api/system", response_model=SystemStatusPublic)
+    async def get_system() -> SystemStatusPublic:
+        return service.get_system_status()
+
+    @app.get("/api/accounts", response_model=list[AccountPublic])
+    async def list_accounts() -> list[AccountPublic]:
+        return service.list_accounts()
+
+    @app.post("/api/accounts", response_model=AccountPublic, status_code=201)
+    async def create_account(payload: AccountCreate) -> AccountPublic:
+        try:
+            return await service.create_account(payload)
+        except CookieParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=400, detail=f"Live cookie check failed: {exc}") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except TransientGatewayError as exc:
+            raise HTTPException(status_code=502, detail=f"Muse auth/check failed: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/accounts/bulk", response_model=BulkImportResult)
+    async def bulk_import(payload: BulkImportRequest) -> BulkImportResult:
+        try:
+            return await service.bulk_import(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/accounts/{account_id}", response_model=AccountPublic)
+    async def patch_account(account_id: str, payload: AccountUpdate) -> AccountPublic:
+        try:
+            return await service.update_account(account_id, payload)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+
+    @app.put("/api/accounts/{account_id}/cookie", response_model=AccountPublic)
+    async def put_cookie(account_id: str, payload: CookieUpdate) -> AccountPublic:
+        try:
+            return await service.update_cookie(
+                account_id, payload.cookies, skip_live_check=payload.skip_live_check
+            )
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+        except CookieParseError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=400, detail=f"Live cookie check failed: {exc}") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except TransientGatewayError as exc:
+            raise HTTPException(status_code=502, detail=f"Muse auth/check failed: {exc}") from exc
+
+    @app.delete("/api/accounts/{account_id}")
+    async def delete_account(account_id: str) -> dict[str, Any]:
+        deleted = await service.delete_account(account_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Account not found")
+        return {"deleted": True, "id": account_id}
+
+    @app.post("/api/accounts/{account_id}/probe", response_model=AccountPublic)
+    async def probe_account(account_id: str) -> AccountPublic:
+        try:
+            return await service.probe_account(account_id, interactive=True)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+
+    @app.post("/api/accounts/{account_id}/wake", response_model=AccountPublic)
+    async def wake_account(account_id: str) -> AccountPublic:
+        try:
+            return await service.wake_account(account_id, interactive=True)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+
+    @app.get("/api/accounts/{account_id}/events", response_model=list[AccountEventPublic])
+    async def account_events(
+        account_id: str, limit: int = Query(default=50, ge=1, le=200)
+    ) -> list[AccountEventPublic]:
+        try:
+            return service.list_events(account_id, limit=limit)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+
+    @app.post("/api/jobs/wake-all", response_model=WakeAllStatusPublic)
+    async def wake_all() -> WakeAllStatusPublic:
+        return await service.start_wake_all()
+
+    @app.post("/api/jobs/wake-all/cancel", response_model=WakeAllStatusPublic)
+    async def cancel_wake_all() -> WakeAllStatusPublic:
+        return await service.cancel_wake_all()
+
+    @app.get("/api/stream")
+    async def stream(request: Request) -> StreamingResponse:
+        async def event_gen():
+            async for chunk in broker.subscribe():
+                if await request.is_disconnected():
+                    break
+                yield chunk
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    return app

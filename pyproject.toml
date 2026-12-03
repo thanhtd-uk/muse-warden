@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "muse-warden"
+dynamic = ["version"]
+description = "Lightweight Docker daemon and admin UI keeping multiple Muse accounts awake with channel-agnostic chat hooks."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.32,<1.0",
+    "pydantic-settings>=2.6,<3.0",
+    "cryptography>=43.0",
+    "PyJWT>=2.9,<3.0",
+    "httpx>=0.27,<1.0",
+    "muse-cli",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27,<1.0",
+]
+
+[project.scripts]
+muse-warden = "muse_warden.__main__:main"
+
+[tool.hatch.version]
+path = "src/muse_warden/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/muse_warden"]
+
+[tool.uv.sources]
+muse-cli = { path = "vendor/muse-cli", editable = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

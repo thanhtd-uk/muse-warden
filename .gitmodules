@@ -1,0 +1,3 @@
+[submodule "vendor/muse-cli"]
+	path = vendor/muse-cli
+	url = https://github.com/nikships/muse-cli

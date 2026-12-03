@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.pytest_cache
+__pycache__
+data
+.env
+.env.*
+tests
+docs
+vendor/muse-cli/.git
+vendor/muse-cli/.github
+vendor/muse-cli/site
+vendor/muse-cli/assets
+vendor/muse-cli/tests
+vendor/muse-cli/src/muse_cli/tui
+vendor/muse-cli/AGENTS.md

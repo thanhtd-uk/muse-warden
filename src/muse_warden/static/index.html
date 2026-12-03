@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>muse-warden</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="/static/vendor/alpine.min.js"></script>
+  <script src="/static/app.js"></script>
+</head>
+<body x-data="wardenApp()" x-cloak>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1>muse-warden</h1>
+        <div class="sub">
+          <span x-text="sseConnected ? 'SSE Live' : 'Polling'"></span>
+          &middot; Default interval <span x-text="Math.round(system.default_interval_sec / 60) + 'm'"></span>
+          &middot; BG slots <span x-text="system.bg_active + '/' + system.bg_concurrency_limit + ' (max ' + system.bg_concurrency_default + ')'"></span>
+        </div>
+      </div>
+      <div class="actions">
+        <span class="badge" :class="'badge-' + system.circuit_state" x-text="'CB: ' + system.circuit_state"></span>
+        <button class="primary" @click="openAdd()">+ Add Account</button>
+        <button @click="openBulk()">Bulk Import</button>
+        <template x-if="!system.wake_all.running">
+          <button @click="startWakeAll()" :disabled="accounts.length === 0">Wake All</button>
+        </template>
+        <template x-if="system.wake_all.running">
+          <button class="danger" @click="cancelWakeAll()">Cancel Wake All</button>
+        </template>
+      </div>
+    </header>
+
+    <section class="cards">
+      <div class="card"><div class="label">Total</div><div class="value" x-text="system.total_accounts"></div></div>
+      <div class="card"><div class="label">Alive</div><div class="value" style="color:#56d364" x-text="system.counts.ALIVE || 0"></div></div>
+      <div class="card"><div class="label">Waking</div><div class="value" style="color:#e3b341" x-text="system.counts.WAKING || 0"></div></div>
+      <div class="card"><div class="label">Sleeping</div><div class="value" style="color:#79c0ff" x-text="system.counts.SLEEPING || 0"></div></div>
+      <div class="card"><div class="label">Expired</div><div class="value" style="color:#ff7b72" x-text="system.counts.COOKIE_EXPIRED || 0"></div></div>
+      <div class="card"><div class="label">Error</div><div class="value" style="color:#ffa198" x-text="system.counts.ERROR || 0"></div></div>
+    </section>
+
+    <section class="progress-box" x-show="system.wake_all.running || system.wake_all.finished_at">
+      <div style="display:flex; justify-content:space-between; font-size:12px;">
+        <span>
+          <strong x-text="system.wake_all.running ? 'Wake All running' : 'Last Wake All finished'"></strong>
+          <span x-show="system.wake_all.current_account_id" class="mono">
+            &middot; current: <span x-text="system.wake_all.current_account_id"></span>
+          </span>
+        </span>
+        <span class="mono">
+          <span x-text="system.wake_all.completed + '/' + system.wake_all.total"></span>
+          (ok: <span x-text="system.wake_all.succeeded"></span>, fail: <span x-text="system.wake_all.failed"></span>)
+        </span>
+      </div>
+      <div class="progress-bar-wrap">
+        <div class="progress-bar-fill" :style="`width: ${system.wake_all.total ? (system.wake_all.completed * 100 / system.wake_all.total) : 0}%`"></div>
+      </div>
+    </section>
+
+    <section class="toolbar">
+      <div class="chips">
+        <template x-for="st in ['ALL','ALIVE','WAKING','SLEEPING','COOKIE_EXPIRED','ERROR','NEW','DISABLED']" :key="st">
+          <button class="chip" :class="{ active: filterStatus === st }" @click="filterStatus = st" x-text="st"></button>
+        </template>
+      </div>
+      <input type="text" class="search" placeholder="Search id, name, vm_id..." x-model="search" />
+    </section>
+
+    <section class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Account</th>
+            <th>Status</th>
+            <th>VM ID</th>
+            <th>Cookie FP</th>
+            <th>Last Alive</th>
+            <th>Next Check</th>
+            <th>Last Error</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-if="filteredAccounts.length === 0">
+            <tr><td colspan="8" class="muted" style="text-align:center; padding:24px;">No accounts matching filter.</td></tr>
+          </template>
+          <template x-for="acc in filteredAccounts" :key="acc.id">
+            <tr>
+              <td>
+                <div style="font-weight:600" x-text="acc.name"></div>
+                <div class="mono muted" x-text="acc.id"></div>
+              </td>
+              <td>
+                <span class="badge" :class="'badge-' + acc.status" x-text="acc.status"></span>
+                <div class="muted" x-show="acc.waking_attempts > 0" x-text="'wake #' + acc.waking_attempts"></div>
+              </td>
+              <td class="mono" x-text="acc.vm_id || '—'"></td>
+              <td>
+                <div class="mono" x-text="acc.cookie_fingerprint"></div>
+                <div class="muted" x-text="fmtRel(acc.cookie_updated_at)"></div>
+              </td>
+              <td>
+                <div x-text="fmtTime(acc.last_alive_at)"></div>
+                <div class="muted" x-text="fmtRel(acc.last_alive_at)"></div>
+              </td>
+              <td>
+                <div x-text="fmtTime(acc.next_check_at)"></div>
+                <div class="muted" x-text="fmtRel(acc.next_check_at)"></div>
+              </td>
+              <td style="max-width:240px;">
+                <div class="mono" style="color:#ffa198" x-show="acc.last_error_code" x-text="acc.last_error_code"></div>
+                <div class="muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" :title="acc.last_error_summary || ''" x-text="acc.last_error_summary || '—'"></div>
+              </td>
+              <td>
+                <div class="row-actions">
+                  <button class="sm primary" :disabled="isBusy(acc.id)" @click="runAction(acc, 'wake')">Wake</button>
+                  <button class="sm" :disabled="isBusy(acc.id)" @click="runAction(acc, 'probe')">Probe</button>
+                  <button class="sm" @click="openCookie(acc)">Cookie</button>
+                  <button class="sm" @click="openEdit(acc)">Edit</button>
+                  <button class="sm" @click="openEvents(acc)">Log</button>
+                  <button class="sm danger" @click="deleteAccount(acc)">Del</button>
+                </div>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <!-- Add Account Modal -->
+  <div class="modal-backdrop" x-show="showAddModal" @click.self="showAddModal = false">
+    <div class="modal">
+      <h2>Add Muse Account</h2>
+      <div class="error-box" x-show="addError" x-text="addError"></div>
+      <div class="field">
+        <label>Display Name *</label>
+        <input type="text" x-model="addForm.name" placeholder="Muse 01" />
+      </div>
+      <div class="field">
+        <label>Account Slug ID (optional, auto-generated acc-01... if blank)</label>
+        <input type="text" x-model="addForm.id" placeholder="acc-01" />
+      </div>
+      <div class="field">
+        <label>Cookies * (Raw header, bare <code>hatch_sess</code> value, Netscape cookies.txt, or Cookie-Editor JSON)</label>
+        <textarea rows="4" x-model="addForm.cookies" placeholder="hatch_sess=... hoặc dán trực tiếp giá trị hatch_sess"></textarea>
+      </div>
+      <div class="field">
+        <label>Cached VM ID (optional, auto-discovered when awake)</label>
+        <input type="text" x-model="addForm.vm_id" placeholder="vm-..." />
+      </div>
+      <div class="field">
+        <label>Wake Interval Override (seconds, blank = global default)</label>
+        <input type="number" x-model="addForm.wake_interval_sec" min="60" placeholder="600" />
+      </div>
+      <div class="field">
+        <label>Notes</label>
+        <input type="text" x-model="addForm.notes" />
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" x-model="addForm.skip_live_check" />
+        <span>Skip live auth/check validation on save</span>
+      </label>
+      <div class="modal-footer">
+        <button @click="showAddModal = false">Cancel</button>
+        <button class="primary" :disabled="addBusy" @click="submitAdd()" x-text="addBusy ? 'Validating...' : 'Save Account'"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bulk Import Modal -->
+  <div class="modal-backdrop" x-show="showBulkModal" @click.self="showBulkModal = false">
+    <div class="modal">
+      <h2>Bulk Import Accounts</h2>
+      <div class="error-box" x-show="bulkError" x-text="bulkError"></div>
+      <div class="ok-box" x-show="bulkResult">
+        Created: <strong x-text="bulkResult?.created_count"></strong>, Failed: <strong x-text="bulkResult?.failed_count"></strong>
+      </div>
+      <div class="field">
+        <label>One account per line: <code>Name | cookies</code> or just <code>cookies</code> / bare <code>hatch_sess</code> (auto-slug acc-01, acc-02...)</label>
+        <textarea rows="7" x-model="bulkForm.raw_lines" placeholder="Muse 01 | hatch_sess=...&#10;8c0d3199-..."></textarea>
+      </div>
+      <div class="field">
+        <label>Auto-slug Prefix</label>
+        <input type="text" x-model="bulkForm.prefix" placeholder="acc-" />
+      </div>
+      <div class="field">
+        <label>Wake Interval Override (seconds, optional)</label>
+        <input type="number" x-model="bulkForm.wake_interval_sec" min="60" placeholder="600" />
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" x-model="bulkForm.validate_live" />
+        <span>Run live auth/check for every row during import (slower)</span>
+      </label>
+      <div class="modal-footer">
+        <button @click="showBulkModal = false">Close</button>
+        <button class="primary" :disabled="bulkBusy" @click="submitBulk()" x-text="bulkBusy ? 'Importing...' : 'Import'"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update Cookie Modal -->
+  <div class="modal-backdrop" x-show="showCookieModal" @click.self="showCookieModal = false">
+    <div class="modal">
+      <h2>Update Cookie: <span class="mono" x-text="cookieTarget?.id"></span></h2>
+      <p class="muted">Saved cookies are encrypted at rest and never displayed back. Paste new cookies below to overwrite.</p>
+      <div class="error-box" x-show="cookieError" x-text="cookieError"></div>
+      <div class="field">
+        <label>New Cookies *</label>
+        <textarea rows="5" x-model="cookieForm.cookies" placeholder="hatch_sess=... hoặc dán trực tiếp giá trị hatch_sess"></textarea>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" x-model="cookieForm.skip_live_check" />
+        <span>Skip live auth/check validation</span>
+      </label>
+      <div class="modal-footer">
+        <button @click="showCookieModal = false">Cancel</button>
+        <button class="primary" :disabled="cookieBusy" @click="submitCookie()" x-text="cookieBusy ? 'Checking...' : 'Update Cookie'"></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Account Modal -->
+  <div class="modal-backdrop" x-show="showEditModal" @click.self="showEditModal = false">
+    <div class="modal">
+      <h2>Edit Account: <span class="mono" x-text="editTarget?.id"></span></h2>
+      <div class="error-box" x-show="editError" x-text="editError"></div>
+      <div class="field"><label>Name</label><input type="text" x-model="editForm.name" /></div>
+      <div class="field"><label>VM ID</label><input type="text" x-model="editForm.vm_id" /></div>
+      <div class="field"><label>Wake Interval (sec, blank = global)</label><input type="number" x-model="editForm.wake_interval_sec" min="60" /></div>
+      <div class="field"><label>Notes</label><input type="text" x-model="editForm.notes" /></div>
+      <label class="checkbox-row">
+        <input type="checkbox" x-model="editForm.enabled" />
+        <span>Enabled in keep-alive scheduler</span>
+      </label>
+      <div class="modal-footer">
+        <button @click="showEditModal = false">Cancel</button>
+        <button class="primary" :disabled="editBusy" @click="submitEdit()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Events Drawer Modal -->
+  <div class="modal-backdrop" x-show="showEventsModal" @click.self="showEventsModal = false">
+    <div class="modal" style="max-width:760px;">
+      <h2>Recent Events: <span class="mono" x-text="eventsTarget?.id"></span></h2>
+      <div class="table-wrap" style="max-height:55vh; overflow:auto;">
+        <table>
+          <thead><tr><th>Time</th><th>Event</th><th>Transition</th><th>Latency</th><th>Detail</th></tr></thead>
+          <tbody>
+            <template x-for="ev in eventsList" :key="ev.id">
+              <tr>
+                <td class="mono muted" x-text="fmtTime(ev.created_at)"></td>
+                <td class="mono" x-text="ev.event_type"></td>
+                <td class="mono muted" x-text="(ev.old_status || '—') + ' -> ' + (ev.new_status || '—')"></td>
+                <td class="mono muted" x-text="ev.latency_ms != null ? ev.latency_ms + 'ms' : '—'"></td>
+                <td class="muted" x-text="ev.detail || ev.error_code || '—'"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-footer"><button @click="showEventsModal = false">Close</button></div>
+    </div>
+  </div>
+
+  <div class="toast" x-show="toastMsg" x-text="toastMsg"></div>
+</body>
+</html>
