@@ -80,6 +80,15 @@ docker buildx build --platform linux/arm64 --load -t muse-warden:arm64 .
    docker compose logs -f muse-warden
    ```
 
+### Optional — Cloudflare WARP Sidecar for Datacenter IPs (Oracle Cloud)
+If `muse.ai/api/session` returns `unavailable` (`retryable`) or `/api/hatch/token` returns `401` from a datacenter IP, enable the self-contained WARP sidecar (`docker-compose.warp.yml`) or point `WARDEN_PROXY_URL` to a clean US/JP proxy in `.env`:
+```ini
+COMPOSE_FILE=docker-compose.yml:docker-compose.warp.yml
+WARDEN_PROXY_URL=socks5h://warp:1080
+WARDEN_PROXY_WSS_MODE=hybrid
+```
+In `hybrid` mode, newly minted `hatch_token`s activate cleanly through WARP (~565ms once per 15 minutes), while subsequent Noise-XX WebSocket probes run directly from the VPS at ~144ms latency.
+
 ---
 
 ## 4. End-to-End Verification Checklist (Tunnel + Cloudflare Access)

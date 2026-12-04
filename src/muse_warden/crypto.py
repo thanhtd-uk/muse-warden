@@ -21,6 +21,7 @@ _SCRYPT_DKLEN = 32
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b(hatch_sess|cookie|authorization|bearer|token|access_token|hatch_token|app_secret)\s*[:=]\s*[^\s;,\"']+"
 )
+_URL_CREDS_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 
 
@@ -107,6 +108,7 @@ def sanitize_error(msg: str, max_len: int = 240) -> str:
     if not msg:
         return ""
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", msg)
+    cleaned = _URL_CREDS_RE.sub(r"\1[REDACTED]@", cleaned)
     cleaned = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:

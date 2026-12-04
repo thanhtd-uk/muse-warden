@@ -49,6 +49,9 @@ class Settings(BaseSettings):
 
     # Optional outbound proxy for curl_cffi sessions
     warden_proxy_url: str = Field(default="", alias="WARDEN_PROXY_URL")
+    warden_proxy_wss_mode: Literal["always", "hybrid", "direct"] = Field(
+        default="hybrid", alias="WARDEN_PROXY_WSS_MODE"
+    )
 
     # Concurrency & Scheduling (tuned for Oracle ARM 1 OCPU / 6GB RAM)
     warden_default_interval_sec: int = Field(

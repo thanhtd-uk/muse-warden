@@ -53,6 +53,7 @@ def create_app(
         http_timeout_sec=cfg.warden_http_timeout_sec,
         gateway_timeout_sec=cfg.warden_gateway_timeout_sec,
         proxy_url=cfg.warden_proxy_url,
+        proxy_wss_mode=cfg.warden_proxy_wss_mode,
     )
     alerts = AlertNotifier(
         webhook_url=cfg.warden_alert_webhook_url,

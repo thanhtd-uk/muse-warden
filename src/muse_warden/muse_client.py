@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import email.utils
+import os
+import threading
 import time
+import urllib.parse
 from typing import Any
 
 from curl_cffi import requests as rq
+from curl_cffi.requests import WebSocket
+from curl_cffi.requests.websockets import WebSocketTimeout
 from muse_cli import cli as muse_cli_ops
-from muse_cli.gateway import Gateway, GatewayError, _hatch_headers
+from muse_cli.gateway import GATEWAY_HOST, Gateway, GatewayError, _hatch_headers
+from noise.connection import Keypair, NoiseConnection
 
 from .crypto import sanitize_error
 
@@ -67,6 +73,56 @@ def parse_retry_after(header_value: str | None) -> float | None:
         return None
 
 
+class _ProxiedGateway(Gateway):
+    """Gateway subclass routing wss://hatch.metaaivm.com through an explicit proxy URL."""
+
+    def __init__(
+        self,
+        vm_id: str,
+        hatch_token: str,
+        proxy_url: str,
+        timeout: float = 20.0,
+    ) -> None:
+        self.vm_id = vm_id
+        url = (
+            f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
+            f"&auth_token={urllib.parse.quote(hatch_token, safe='')}"
+        )
+        self.ws = WebSocket()
+        try:
+            self.ws.connect(
+                url,
+                impersonate="chrome",
+                proxy=proxy_url,
+                timeout=timeout,
+                verify=True,
+            )
+        except rq.exceptions.Timeout:
+            self.close()
+            raise TimeoutError("gateway connect timed out") from None
+        try:
+            noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
+            noise.set_as_initiator()
+            noise.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+            noise.start_handshake()
+            self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=timeout)
+            m2, _ = self.ws.recv(timeout=timeout)
+            noise.read_message(bytes(m2))
+            self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=timeout)
+            assert noise.handshake_finished
+        except (WebSocketTimeout, rq.exceptions.Timeout):
+            self.close()
+            raise TimeoutError("gateway handshake timed out") from None
+        except BaseException:
+            self.close()
+            raise
+        self.noise = noise
+        self.stream = 1
+        self._send_lock = threading.Lock()
+        self._recv_lock = threading.Lock()
+        self._chunks = {}
+
+
 class MuseClient:
     """Stateless per-call wrapper around muse.ai HTTPS + muse_cli.Gateway."""
 
@@ -75,10 +131,15 @@ class MuseClient:
         http_timeout_sec: float = 15.0,
         gateway_timeout_sec: float = 20.0,
         proxy_url: str = "",
+        proxy_wss_mode: str = "hybrid",
     ) -> None:
         self.http_timeout_sec = http_timeout_sec
         self.gateway_timeout_sec = gateway_timeout_sec
         self.proxy_url = proxy_url.strip()
+        mode = (proxy_wss_mode or "hybrid").strip().lower()
+        if mode not in ("always", "hybrid", "direct"):
+            raise ValueError(f"Unsupported proxy_wss_mode: {proxy_wss_mode!r}")
+        self.proxy_wss_mode = mode
 
     def _session_kwargs(self) -> dict[str, Any]:
         kw: dict[str, Any] = {"impersonate": "chrome"}
@@ -209,14 +270,23 @@ class MuseClient:
         )
         return data
 
-    def _connect_gateway(
+    def _open_gateway_once(
         self,
         cookies: str,
         vm_id: str,
         access_token: str,
         hatch_token: str,
+        *,
+        use_proxy: bool,
     ) -> Gateway:
         try:
+            if use_proxy and self.proxy_url:
+                return _ProxiedGateway(
+                    vm_id=vm_id,
+                    hatch_token=hatch_token,
+                    proxy_url=self.proxy_url,
+                    timeout=self.gateway_timeout_sec,
+                )
             return Gateway(
                 cookies,
                 vm_id=vm_id,
@@ -241,6 +311,35 @@ class MuseClient:
                     f"Gateway connect refused (VM likely sleeping): {sanitize_error(msg)}"
                 ) from exc
             raise TransientGatewayError(f"Gateway connect failed: {sanitize_error(msg)}") from exc
+
+    def _connect_gateway(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+    ) -> Gateway:
+        if not self.proxy_url or self.proxy_wss_mode == "direct":
+            return self._open_gateway_once(
+                cookies, vm_id, access_token, hatch_token, use_proxy=False
+            )
+        if self.proxy_wss_mode == "always":
+            return self._open_gateway_once(
+                cookies, vm_id, access_token, hatch_token, use_proxy=True
+            )
+        # hybrid: try direct first (fast/0 proxy bandwidth); fall back to proxy on 401/403 upgrade rejection
+        try:
+            return self._open_gateway_once(
+                cookies, vm_id, access_token, hatch_token, use_proxy=False
+            )
+        except TransientGatewayError as exc:
+            if isinstance(exc, (GatewayTimeoutError, GatewayWakeNeededError)):
+                raise
+            if str(exc).startswith("Gateway upgrade rejected:"):
+                return self._open_gateway_once(
+                    cookies, vm_id, access_token, hatch_token, use_proxy=True
+                )
+            raise
 
     def probe_gateway(
         self,
