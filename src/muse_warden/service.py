@@ -35,6 +35,8 @@ from .models import (
     ChatReply,
     CircuitState,
     SystemStatusPublic,
+    TestChatApprovalDecideResponse,
+    TestChatApprovalPublic,
     TestChatCloseResponse,
     TestChatCreateResponse,
     TestChatHistoryResponse,
@@ -44,6 +46,7 @@ from .models import (
     WakeAllStatusPublic,
 )
 from .muse_client import (
+    ApprovalNotFoundError,
     BearerRejectedError,
     CookieExpiredError,
     GatewayTimeoutError,
@@ -2153,8 +2156,33 @@ class MuseAccountService:
                 cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
                 vm_id = sess["vm_id"]
                 deadline = time.monotonic() + min(25.0, self.settings.warden_gateway_timeout_sec + 5.0)
+                if hasattr(self.client, "fetch_test_history_with_approvals_sync"):
+                    history_fn = lambda at, ht, to: self._run_io(
+                        self.client.fetch_test_history_with_approvals_sync,
+                        cookies,
+                        vm_id,
+                        at,
+                        ht,
+                        muse_session_id,
+                        limit,
+                        to,
+                    )
+                else:
+                    history_fn = lambda at, ht, to: self._run_io(
+                        lambda c, v, a, h, s, lim, timeout: (
+                            self.client.fetch_test_history_sync(c, v, a, h, s, lim, timeout),
+                            [],
+                        ),
+                        cookies,
+                        vm_id,
+                        at,
+                        ht,
+                        muse_session_id,
+                        limit,
+                        to,
+                    )
                 try:
-                    raw_events, _, _ = await self._execute_with_bounded_wake(
+                    hist_tuple, _, _ = await self._execute_with_bounded_wake(
                         account_id=account_id,
                         row=acc,
                         cookies=cookies,
@@ -2163,16 +2191,7 @@ class MuseAccountService:
                         wake_cap_sec=0.0,
                         allow_wake=False,
                         op_cap_sec=self.settings.warden_gateway_timeout_sec,
-                        op_fn=lambda at, ht, to: self._run_io(
-                            self.client.fetch_test_history_sync,
-                            cookies,
-                            vm_id,
-                            at,
-                            ht,
-                            muse_session_id,
-                            limit,
-                            to,
-                        ),
+                        op_fn=history_fn,
                     )
                 except SessionNotFoundError as exc:
                     self.db.delete_test_chat_session(chat_id)
@@ -2188,6 +2207,7 @@ class MuseAccountService:
                     await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
                     raise
 
+                raw_events, raw_approvals = hist_tuple
                 # Recheck state & expiry after upstream fetch before exposing transcript
                 post_sess = self.db.get_test_chat_session(chat_id)
                 if not post_sess:
@@ -2198,6 +2218,9 @@ class MuseAccountService:
                 msgs = self._project_test_chat_messages(
                     raw_events, self._test_chat_prompts.get(chat_id)
                 )
+                approvals = [
+                    TestChatApprovalPublic(**a) for a in (raw_approvals or [])
+                ]
                 return TestChatHistoryResponse(
                     chat_id=chat_id,
                     account_id=account_id,
@@ -2208,6 +2231,96 @@ class MuseAccountService:
                     pending_cleanup=False,
                     expires_at=post_sess["expires_at"],
                     messages=msgs,
+                    pending_approvals=approvals,
+                )
+
+    async def decide_test_chat_approval(
+        self,
+        chat_id: str,
+        approval_id: str,
+        decision: str,
+    ) -> TestChatApprovalDecideResponse:
+        return await self._run_shielded_test_chat(
+            self._decide_test_chat_approval_impl(chat_id, approval_id, decision)
+        )
+
+    async def _decide_test_chat_approval_impl(
+        self,
+        chat_id: str,
+        approval_id: str,
+        decision: str,
+    ) -> TestChatApprovalDecideResponse:
+        pre = self.db.get_test_chat_session(chat_id)
+        if not pre:
+            raise TestChatNotFoundError(chat_id)
+        account_id = pre["account_id"]
+
+        async with self.limiter.interactive_slot():
+            async with self._runtime(account_id).lock:
+                sess = self.db.get_test_chat_session(chat_id)
+                if not sess:
+                    raise TestChatNotFoundError(chat_id)
+                if sess["state"] != TestChatState.ACTIVE.value:
+                    raise TestChatInvalidStateError("Test chat is not active.")
+                now = time.time()
+                if sess["expires_at"] <= now:
+                    raise TestChatInvalidStateError("Test chat session expired.")
+                muse_session_id = (sess.get("muse_session_id") or "").strip()
+                if not muse_session_id:
+                    raise TestChatInvalidStateError("Missing remote Muse session_id.")
+
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    raise AccountNotFoundError(account_id)
+                if not acc["enabled"] or acc["status"] != AccountStatus.ALIVE.value:
+                    raise TestChatInvalidStateError(
+                        f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
+                    )
+
+                vm_id = sess["vm_id"]
+                cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                deadline = time.monotonic() + 20.0
+                try:
+                    await self._execute_with_bounded_wake(
+                        account_id=account_id,
+                        row=acc,
+                        cookies=cookies,
+                        vm_id=vm_id,
+                        deadline=deadline,
+                        wake_cap_sec=0.0,
+                        allow_wake=False,
+                        op_cap_sec=15.0,
+                        op_fn=lambda at, ht, to: self._run_io(
+                            self.client.decide_test_approval_sync,
+                            cookies,
+                            vm_id,
+                            at,
+                            ht,
+                            muse_session_id,
+                            approval_id,
+                            decision,
+                            to,
+                        ),
+                    )
+                except CookieExpiredError:
+                    self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                    raise
+                except RateLimitError as rl_exc:
+                    await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+                    raise
+
+                done_now = time.time()
+                new_exp = done_now + self.settings.warden_test_chat_idle_ttl_sec
+                self.db.update_test_chat_session(
+                    chat_id,
+                    {"last_activity_at": done_now, "expires_at": new_exp},
+                )
+                return TestChatApprovalDecideResponse(
+                    chat_id=chat_id,
+                    approval_id=approval_id,
+                    decision="allow_once" if decision == "allow_once" else "deny",
+                    ok=True,
+                    expires_at=new_exp,
                 )
 
     async def _attempt_remote_delete_locked(
@@ -2289,7 +2402,12 @@ class MuseAccountService:
                 },
             )
             return False, "VM_SLEEPING"
-        except TransientGatewayError:
+        except TransientGatewayError as exc:
+            logger.warning(
+                "Test chat remote delete failed for %s: %s",
+                acc["id"],
+                sanitize_error(str(exc), max_len=140),
+            )
             sess = self.db.get_test_chat_session(chat_id)
             attempts = int((sess or {}).get("cleanup_attempts") or 0) + 1
             delay = full_jitter_backoff(attempts, base=15.0, cap=600.0)

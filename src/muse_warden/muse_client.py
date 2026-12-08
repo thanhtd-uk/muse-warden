@@ -65,6 +65,10 @@ class SessionNotFoundError(MuseClientError):
     """Target Muse side-chat session does not exist on the VM (404 / not_found)."""
 
 
+class ApprovalNotFoundError(MuseClientError):
+    """Target Sentinel approval does not exist or is not pending for this session."""
+
+
 class SessionStartUnknownError(MuseClientError):
     """Outcome of session.start RPC is ambiguous (timeout/reset/5xx/missing-id after send)."""
 
@@ -530,6 +534,136 @@ class MuseClient:
             return "session" in low or "not_found" in low or not low.strip()
         return "session not found" in low
 
+    @staticmethod
+    def _is_session_active_conflict_error(exc: GatewayError) -> bool:
+        """Detect session.delete rejection caused by an active/blocked run."""
+        if exc.status == 409:
+            return True
+        if exc.status not in (-1, 400, 409, 423):
+            return False
+        raw = exc.payload
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        elif isinstance(raw, dict):
+            parsed = raw
+        else:
+            parsed = None
+
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip().lower()
+                kind = str(err.get("kind") or "").strip().lower()
+                if code == "conflict" or kind == "conflict":
+                    return True
+            elif isinstance(err, str) and "conflict" in err.lower():
+                return True
+
+        low = str(raw or "").lower()
+        return (
+            "conflict" in low
+            or "active run" in low
+            or "still running" in low
+            or "hasn't stopped" in low
+        )
+
+    @staticmethod
+    def _approval_thread_id(item: dict[str, Any]) -> str:
+        trace = item.get("runtime_request_trace")
+        if isinstance(trace, dict) and trace.get("thread_id"):
+            return str(trace["thread_id"]).strip()
+        scope = item.get("scope")
+        if isinstance(scope, dict):
+            if scope.get("thread_id"):
+                return str(scope["thread_id"]).strip()
+            s_trace = scope.get("runtime_request_trace")
+            if isinstance(s_trace, dict) and s_trace.get("thread_id"):
+                return str(s_trace["thread_id"]).strip()
+        for key in ("thread_id", "session_id"):
+            if item.get(key):
+                return str(item[key]).strip()
+        return ""
+
+    @classmethod
+    def _extract_scoped_approvals(
+        cls, res: Any, session_id: str
+    ) -> list[dict[str, Any]]:
+        """Filter Sentinel pending approvals strictly to side-chat `session_id`."""
+        sid = (session_id or "").strip()
+        if not sid or not isinstance(res, dict):
+            return []
+        items = res.get("pending")
+        if items is None:
+            items = res.get("pending_approvals")
+        if not isinstance(items, list):
+            return []
+
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "pending").strip().lower()
+            if status != "pending":
+                continue
+            approval_id = str(item.get("approval_id") or "").strip()
+            if not approval_id:
+                continue
+            if cls._approval_thread_id(item) != sid:
+                continue
+
+            raw_opts = item.get("decision_options")
+            parsed_opts: list[str] = []
+            if isinstance(raw_opts, list):
+                for opt in raw_opts:
+                    kind = (
+                        opt.get("kind")
+                        if isinstance(opt, dict)
+                        else (opt if isinstance(opt, str) else "")
+                    )
+                    norm = str(kind or "").strip().lower()
+                    if norm in ("allow_once", "deny") and norm not in parsed_opts:
+                        parsed_opts.append(norm)
+                if not parsed_opts and len(raw_opts) == 0:
+                    parsed_opts = ["allow_once", "deny"]
+            elif raw_opts is None:
+                parsed_opts = ["allow_once", "deny"]
+
+            display = item.get("display") if isinstance(item.get("display"), dict) else {}
+            action_label = str(
+                item.get("action_label") or display.get("action_label") or "Approval required"
+            ).strip()[:200]
+            display_name = str(
+                item.get("display_name") or display.get("display_name") or ""
+            ).strip()[:120]
+            reason = str(
+                item.get("short_explanation")
+                or display.get("short_explanation")
+                or item.get("reason")
+                or display.get("reason")
+                or ""
+            ).strip()[:600]
+            preview = str(item.get("payload_preview") or "").strip()[:800]
+            req_ms = item.get("requested_at_ms")
+            requested_at_ms = int(req_ms) if isinstance(req_ms, (int, float)) else None
+
+            out.append(
+                {
+                    "approval_id": approval_id,
+                    "action_label": action_label or "Approval required",
+                    "display_name": display_name,
+                    "reason": reason,
+                    "preview": preview,
+                    "decision_options": parsed_opts,
+                    "requested_at_ms": requested_at_ms,
+                }
+            )
+        return out
+
     def start_test_session_sync(
         self,
         cookies: str,
@@ -643,17 +777,44 @@ class MuseClient:
         timeout: float | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch scoped side-chat history sorted ascending by seq."""
+        events, _ = self.fetch_test_history_with_approvals_sync(
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            session_id,
+            limit=limit,
+            timeout=timeout,
+            include_approvals=False,
+        )
+        return events
+
+    def fetch_test_history_with_approvals_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        limit: int = 40,
+        timeout: float | None = None,
+        *,
+        include_approvals: bool = True,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Fetch scoped side-chat history plus best-effort session-scoped Sentinel approvals."""
         sid = self._require_session_id(session_id)
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
         gw = self._connect_gateway(
             cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
         )
         try:
+            rem_hist = max(1.0, deadline - time.monotonic())
             try:
                 res = gw.call_json(
                     "chat.history",
                     body={"limit": limit, "session_id": sid},
-                    timeout=rpc_timeout,
+                    timeout=rem_hist,
                 )
             except GatewayError as exc:
                 if self._is_session_missing_error(exc):
@@ -665,7 +826,91 @@ class MuseClient:
                 raise GatewayTimeoutError(f"chat.history timeout: {exc}") from exc
             except Exception as exc:
                 raise TransientGatewayError(sanitize_error(str(exc))) from exc
-            return sorted(res.get("chat_events", []), key=lambda e: e.get("seq") or 0)
+            events = sorted(res.get("chat_events", []), key=lambda e: e.get("seq") or 0)
+
+            approvals: list[dict[str, Any]] = []
+            if include_approvals:
+                rem_app = deadline - time.monotonic()
+                if rem_app > 1.0:
+                    try:
+                        app_res = gw.call_json("egress.approvals", timeout=min(5.0, rem_app))
+                        approvals = self._extract_scoped_approvals(app_res, sid)
+                    except Exception:
+                        approvals = []
+            return events, approvals
+        finally:
+            gw.close()
+
+    def decide_test_approval_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        approval_id: str,
+        decision: str,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Submit allow_once or deny for an approval strictly scoped to `session_id`."""
+        sid = self._require_session_id(session_id)
+        aid = (approval_id or "").strip()
+        if not aid:
+            raise ValueError("approval_id must be a non-empty string")
+        norm_decision = (decision or "").strip().lower()
+        if norm_decision not in ("allow_once", "deny"):
+            raise ValueError("decision must be 'allow_once' or 'deny'")
+
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            try:
+                app_res = gw.call_json(
+                    "egress.approvals",
+                    timeout=min(8.0, max(1.0, deadline - time.monotonic())),
+                )
+            except GatewayError as exc:
+                if exc.status == 429:
+                    raise RateLimitError("egress.approvals rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"egress.approvals timeout: {exc}") from exc
+            except Exception as exc:
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+            scoped = self._extract_scoped_approvals(app_res, sid)
+            target = next((item for item in scoped if item["approval_id"] == aid), None)
+            if target is None:
+                raise ApprovalNotFoundError(
+                    f"Approval `{aid}` not found or not pending for session `{sid}`"
+                )
+            allowed_opts = target.get("decision_options") or []
+            if allowed_opts and norm_decision not in allowed_opts:
+                raise ValueError(f"Decision '{norm_decision}' not allowed for approval `{aid}`")
+
+            rem_decide = max(1.0, deadline - time.monotonic())
+            try:
+                gw.call_json(
+                    "egress.approval.decide",
+                    path_params={"approval_id": aid},
+                    body={"approval_id": aid, "decision": norm_decision},
+                    timeout=min(10.0, rem_decide),
+                )
+            except GatewayError as exc:
+                low = str(exc.payload or "").lower()
+                if exc.status == 404 or "not_found" in low or "not pending" in low or "already" in low:
+                    raise ApprovalNotFoundError(f"Approval `{aid}` no longer pending") from exc
+                if exc.status == 429:
+                    raise RateLimitError("egress.approval.decide rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"egress.approval.decide timeout: {exc}") from exc
+            except Exception as exc:
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            return {"approval_id": aid, "decision": norm_decision, "ok": True}
         finally:
             gw.close()
 
@@ -678,29 +923,90 @@ class MuseClient:
         session_id: str,
         timeout: float | None = None,
     ) -> bool:
-        """Delete a scoped side chat via session.delete; strict missing-session is treated as deleted."""
+        """Delete a scoped side chat; unblocks running/approval-gated runs with deny+cancel+retry."""
         sid = self._require_session_id(session_id)
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
         gw = self._connect_gateway(
             cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
         )
         try:
-            try:
-                gw.call_json(
-                    "session.delete",
-                    body={"method": "/api/session/delete", "session_id": sid},
-                    timeout=rpc_timeout,
-                )
-            except GatewayError as exc:
-                if self._is_session_missing_error(exc):
+            def _try_delete(cap_sec: float) -> GatewayError | None:
+                rem = max(1.0, deadline - time.monotonic())
+                try:
+                    gw.call_json(
+                        "session.delete",
+                        body={"method": "/api/session/delete", "session_id": sid},
+                        timeout=min(cap_sec, rem),
+                    )
+                    return None
+                except GatewayError as exc:
+                    if self._is_session_missing_error(exc):
+                        return None
+                    if exc.status == 429:
+                        raise RateLimitError("session.delete rate limited") from exc
+                    return exc
+                except TimeoutError as exc:
+                    raise GatewayTimeoutError(f"session.delete timeout: {exc}") from exc
+                except Exception as exc:
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+            def _unblock_once() -> None:
+                rem = deadline - time.monotonic()
+                if rem > 1.2:
+                    try:
+                        app_res = gw.call_json("egress.approvals", timeout=min(4.0, rem))
+                        for item in self._extract_scoped_approvals(app_res, sid):
+                            aid = item["approval_id"]
+                            rem_d = deadline - time.monotonic()
+                            if rem_d <= 1.0:
+                                break
+                            try:
+                                gw.call_json(
+                                    "egress.approval.decide",
+                                    path_params={"approval_id": aid},
+                                    body={"approval_id": aid, "decision": "deny"},
+                                    timeout=min(4.0, rem_d),
+                                )
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                rem_c = deadline - time.monotonic()
+                if rem_c > 1.2:
+                    try:
+                        gw.call_json(
+                            "chat.cancel",
+                            body={"session_id": sid},
+                            timeout=min(4.0, rem_c),
+                        )
+                    except Exception:
+                        pass
+
+            first_err = _try_delete(rpc_timeout)
+            if first_err is None:
+                return True
+            if not self._is_session_active_conflict_error(first_err):
+                raise TransientGatewayError(sanitize_error(str(first_err))) from first_err
+
+            last_err = first_err
+            _unblock_once()
+            for idx, delay in enumerate((0.3, 0.6, 1.2, 2.0, 2.5)):
+                rem = deadline - time.monotonic()
+                if rem <= 1.2:
+                    break
+                time.sleep(min(delay, max(0.0, rem - 1.2)))
+                retry_err = _try_delete(5.0)
+                if retry_err is None:
                     return True
-                if exc.status == 429:
-                    raise RateLimitError("session.delete rate limited") from exc
-                raise TransientGatewayError(sanitize_error(str(exc))) from exc
-            except TimeoutError as exc:
-                raise GatewayTimeoutError(f"session.delete timeout: {exc}") from exc
-            except Exception as exc:
-                raise TransientGatewayError(sanitize_error(str(exc))) from exc
-            return True
+                if not self._is_session_active_conflict_error(retry_err):
+                    raise TransientGatewayError(sanitize_error(str(retry_err))) from retry_err
+                last_err = retry_err
+                if idx == 2:
+                    _unblock_once()
+
+            raise TransientGatewayError(
+                f"session.delete conflict after cancel/deny: {sanitize_error(str(last_err))}"
+            ) from last_err
         finally:
             gw.close()

@@ -79,6 +79,8 @@ document.addEventListener("alpine:init", () => {
       pollTimer: null,
       tickTimer: null,
       nowTick: Date.now(),
+      pendingApprovals: [],
+      decidingApprovalId: null,
     },
 
     async init() {
@@ -478,6 +480,8 @@ document.addEventListener("alpine:init", () => {
         pollTimer: null,
         tickTimer: null,
         nowTick: Date.now(),
+        pendingApprovals: [],
+        decidingApprovalId: null,
       };
     },
 
@@ -695,15 +699,31 @@ document.addEventListener("alpine:init", () => {
           return;
         }
         const msgs = res.messages || [];
+        const approvals = res.pending_approvals || [];
+        const hadApprovals = this.chatState.pendingApprovals.length > 0;
         const wasUnknown = this.chatState.deliveryUnknown;
         this.reconcileLocalMessages(msgs);
         if (wasUnknown && !this.chatState.deliveryUnknown) {
           shouldResumeQueue = true;
         }
+        const prevAppSig = this.chatState.pendingApprovals
+          .map((a) => `${a.approval_id}:${(a.decision_options || []).join(",")}`)
+          .join("|");
+        const nextAppSig = approvals
+          .map((a) => `${a.approval_id}:${(a.decision_options || []).join(",")}`)
+          .join("|");
         const sig = msgs.map((m) => `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}`).join("|");
+        let changed = false;
         if (sig !== this.chatState.lastSignature) {
           this.chatState.lastSignature = sig;
           this.chatState.serverMessages = msgs;
+          changed = true;
+        }
+        if (nextAppSig !== prevAppSig) {
+          this.chatState.pendingApprovals = approvals;
+          changed = true;
+        }
+        if (changed) {
           this.chatState.lastHistoryChangeAt = Date.now();
           this.scrollChatToBottom();
         }
@@ -722,30 +742,43 @@ document.addEventListener("alpine:init", () => {
             hasFinalReplyAfterUser = true;
           }
         }
-        const quietMs = Date.now() - (this.chatState.lastHistoryChangeAt || Date.now());
-        const waitMs = Date.now() - (this.chatState.waitStartedAt || Date.now());
-        this.chatState.inFollowUp = Boolean(hasFinalReplyAfterUser && !hasOpenDraft);
-        if (!manual && this.chatState.waitingReply) {
-          if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 10000) {
-            this.chatState.waitingReply = false;
-            this.chatState.inFollowUp = false;
-          } else if (waitMs >= 60000 && !hasOpenDraft) {
-            this.chatState.waitingReply = false;
-            this.chatState.inFollowUp = false;
+        if (approvals.length > 0) {
+          this.chatState.inFollowUp = false;
+          nextDelay = 3500;
+        } else if (hadApprovals) {
+          this.chatState.waitingReply = true;
+          this.chatState.inFollowUp = false;
+          this.chatState.waitStartedAt = Date.now();
+          this.ensureChatTickTimer();
+          nextDelay = 1200;
+        } else {
+          const quietMs = Date.now() - (this.chatState.lastHistoryChangeAt || Date.now());
+          const waitMs = Date.now() - (this.chatState.waitStartedAt || Date.now());
+          this.chatState.inFollowUp = Boolean(hasFinalReplyAfterUser && !hasOpenDraft);
+          if (!manual && this.chatState.waitingReply) {
+            if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 10000) {
+              this.chatState.waitingReply = false;
+              this.chatState.inFollowUp = false;
+            } else if (waitMs >= 60000 && !hasOpenDraft) {
+              this.chatState.waitingReply = false;
+              this.chatState.inFollowUp = false;
+            }
           }
+          nextDelay = this.chatState.inFollowUp ? 2000 : 1200;
         }
-        nextDelay = this.chatState.inFollowUp ? 2000 : 1200;
       } catch (err) {
         if (myGen !== this.chatState.gen || !this.chatState.open) return;
         const st = err.status || 0;
         if (st === 404 || st === 409) {
           this.chatState.waitingReply = false;
+          this.chatState.pendingApprovals = [];
           this.chatState.errorMsg = "Session was already closed or expired.";
           return;
         }
         if (st === 401 || err.message.toLowerCase().includes("cookie")) {
           this.chatState.cookieExpired = true;
           this.chatState.waitingReply = false;
+          this.chatState.pendingApprovals = [];
           this.chatState.errorMsg = err.message;
           return;
         }
@@ -759,8 +792,55 @@ document.addEventListener("alpine:init", () => {
         if (shouldResumeQueue) {
           this.drainChatQueue();
         }
-        if (this.chatState.waitingReply) {
+        if (this.chatState.waitingReply || this.chatState.pendingApprovals.length > 0) {
           this.scheduleChatPoll(nextDelay);
+        }
+      }
+    },
+
+    async decideChatApproval(approvalId, decision) {
+      if (!this.chatState.open || this.chatState.closing || !this.chatState.chatId) return;
+      if (this.chatState.decidingApprovalId) return;
+      const myGen = this.chatState.gen;
+      this.chatState.decidingApprovalId = approvalId;
+      this.chatState.errorMsg = "";
+      try {
+        await this.api(
+          `/api/test-chat/${encodeURIComponent(this.chatState.chatId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+          {
+            method: "POST",
+            body: JSON.stringify({ decision }),
+          }
+        );
+        if (myGen !== this.chatState.gen || !this.chatState.open || this.chatState.closing) return;
+        this.chatState.pendingApprovals = this.chatState.pendingApprovals.filter(
+          (a) => a.approval_id !== approvalId
+        );
+        this.chatState.waitingReply = true;
+        this.chatState.inFollowUp = false;
+        this.chatState.waitStartedAt = Date.now();
+        this.chatState.lastHistoryChangeAt = Date.now();
+        this.ensureChatTickTimer();
+        this.toast(decision === "allow_once" ? "Allowed once." : "Denied.");
+        this.scheduleChatPoll(500);
+      } catch (err) {
+        if (myGen !== this.chatState.gen || !this.chatState.open) return;
+        const st = err.status || 0;
+        if (st === 404) {
+          this.chatState.pendingApprovals = this.chatState.pendingApprovals.filter(
+            (a) => a.approval_id !== approvalId
+          );
+          this.toast("Approval already resolved.");
+          this.scheduleChatPoll(400);
+        } else {
+          this.chatState.errorMsg = `Approval action failed: ${err.message}`;
+          if (st === 401 || err.message.toLowerCase().includes("cookie")) {
+            this.chatState.cookieExpired = true;
+          }
+        }
+      } finally {
+        if (myGen === this.chatState.gen) {
+          this.chatState.decidingApprovalId = null;
         }
       }
     },

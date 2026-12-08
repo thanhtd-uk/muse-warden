@@ -213,6 +213,28 @@ class TestChatMessagePublic(BaseModel):
     media_badges: list[str] = Field(default_factory=list)
 
 
+class TestChatApprovalPublic(BaseModel):
+    approval_id: str
+    action_label: str
+    display_name: str = ""
+    reason: str = ""
+    preview: str = ""
+    decision_options: list[str] = Field(default_factory=list)
+    requested_at_ms: int | None = None
+
+
+class TestChatApprovalDecideRequest(BaseModel):
+    decision: Literal["allow_once", "deny"]
+
+
+class TestChatApprovalDecideResponse(BaseModel):
+    chat_id: str
+    approval_id: str
+    decision: Literal["allow_once", "deny"]
+    ok: bool = True
+    expires_at: float
+
+
 class TestChatHistoryResponse(BaseModel):
     chat_id: str
     account_id: str
@@ -223,6 +245,7 @@ class TestChatHistoryResponse(BaseModel):
     pending_cleanup: bool = False
     expires_at: float
     messages: list[TestChatMessagePublic] = Field(default_factory=list)
+    pending_approvals: list[TestChatApprovalPublic] = Field(default_factory=list)
 
 
 class TestChatCloseResponse(BaseModel):

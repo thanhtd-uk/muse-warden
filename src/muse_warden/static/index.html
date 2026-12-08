@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -366,10 +366,41 @@
           </div>
         </template>
 
-        <div class="chat-status-line" x-show="chatState.waitingReply">
-          <span class="pulse-dot"></span>
-          <span x-show="!chatInFollowUpWindow" x-text="'Waiting for reply… (' + chatWaitElapsedSec + 's)'"></span>
-          <span x-show="chatInFollowUpWindow">Listening for follow-up…</span>
+        <template x-for="ap in chatState.pendingApprovals" :key="ap.approval_id">
+          <div class="chat-approval-card">
+            <div class="chat-approval-head">
+              <span class="chat-approval-tag">Approval required</span>
+              <span class="muted" x-show="ap.display_name" x-text="ap.display_name"></span>
+            </div>
+            <div class="chat-approval-title" x-text="ap.action_label"></div>
+            <div class="chat-approval-reason" x-show="ap.reason" x-text="ap.reason"></div>
+            <pre class="chat-approval-preview mono" x-show="ap.preview" x-text="ap.preview"></pre>
+            <div class="chat-approval-actions">
+              <button
+                class="sm primary"
+                type="button"
+                x-show="!ap.decision_options || !ap.decision_options.length || ap.decision_options.includes('allow_once')"
+                :disabled="chatState.decidingApprovalId !== null || chatState.closing"
+                @click="decideChatApproval(ap.approval_id, 'allow_once')"
+                x-text="chatState.decidingApprovalId === ap.approval_id ? 'Submitting…' : 'Allow once'"
+              ></button>
+              <button
+                class="sm danger"
+                type="button"
+                x-show="!ap.decision_options || !ap.decision_options.length || ap.decision_options.includes('deny')"
+                :disabled="chatState.decidingApprovalId !== null || chatState.closing"
+                @click="decideChatApproval(ap.approval_id, 'deny')"
+                x-text="chatState.decidingApprovalId === ap.approval_id ? 'Submitting…' : 'Deny'"
+              ></button>
+            </div>
+          </div>
+        </template>
+
+        <div class="chat-status-line" x-show="chatState.waitingReply || chatState.pendingApprovals.length > 0">
+          <span class="pulse-dot" :class="{ 'pulse-dot-warn': chatState.pendingApprovals.length > 0 }"></span>
+          <span x-show="chatState.pendingApprovals.length > 0">Waiting for your approval…</span>
+          <span x-show="chatState.pendingApprovals.length === 0 && !chatInFollowUpWindow" x-text="'Waiting for reply… (' + chatWaitElapsedSec + 's)'"></span>
+          <span x-show="chatState.pendingApprovals.length === 0 && chatInFollowUpWindow">Listening for follow-up…</span>
         </div>
       </div>
 

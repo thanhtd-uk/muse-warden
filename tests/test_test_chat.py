@@ -17,6 +17,7 @@ from muse_warden.db import Database
 from muse_warden.models import AccountCreate, AccountStatus
 from muse_warden.models import TestChatState as _TestChatState
 from muse_warden.muse_client import (
+    ApprovalNotFoundError,
     CookieExpiredError,
     GatewayUpgradeAuthError,
     GatewayWakeNeededError,
@@ -41,14 +42,17 @@ class StubChatClient:
         self.send_calls = []
         self.history_calls = []
         self.delete_calls = []
+        self.decide_calls = []
         self.wake_calls = []
         self.hatch_calls = 0
         self.events_by_session: dict[str, list[dict]] = {}
+        self.approvals_by_session: dict[str, list[dict]] = {}
         self.next_seq = 1
         self.start_behavior = None
         self.send_behavior = None
         self.history_behavior = None
         self.delete_behavior = None
+        self.decide_behavior = None
 
     def fetch_access_token(self, cookies, timeout=None):
         if "expired" in cookies:
@@ -124,6 +128,38 @@ class StubChatClient:
             return self.history_behavior(vm_id, session_id, limit, timeout)
         return list(self.events_by_session.get(session_id, []))[-limit:]
 
+    def fetch_test_history_with_approvals_sync(
+        self, cookies, vm_id, access_token, hatch_token, session_id, limit=40, timeout=None
+    ):
+        events = self.fetch_test_history_sync(
+            cookies, vm_id, access_token, hatch_token, session_id, limit=limit, timeout=timeout
+        )
+        approvals = list(self.approvals_by_session.get(session_id, []))
+        return events, approvals
+
+    def decide_test_approval_sync(
+        self,
+        cookies,
+        vm_id,
+        access_token,
+        hatch_token,
+        session_id,
+        approval_id,
+        decision,
+        timeout=None,
+    ):
+        self.decide_calls.append((vm_id, session_id, approval_id, decision, timeout))
+        if self.decide_behavior:
+            return self.decide_behavior(vm_id, session_id, approval_id, decision, timeout)
+        cur = self.approvals_by_session.get(session_id, [])
+        found = next((a for a in cur if a.get("approval_id") == approval_id), None)
+        if not found:
+            raise ApprovalNotFoundError(f"Approval `{approval_id}` not pending for `{session_id}`")
+        self.approvals_by_session[session_id] = [
+            a for a in cur if a.get("approval_id") != approval_id
+        ]
+        return {"approval_id": approval_id, "decision": decision, "ok": True}
+
     def delete_test_session_sync(
         self, cookies, vm_id, access_token, hatch_token, session_id, timeout=None
     ):
@@ -131,6 +167,7 @@ class StubChatClient:
         if self.delete_behavior:
             return self.delete_behavior(vm_id, session_id, timeout)
         self.events_by_session.pop(session_id, None)
+        self.approvals_by_session.pop(session_id, None)
         return True
 
 
@@ -249,6 +286,139 @@ def test_muse_client_test_chat_methods_and_error_mapping(monkeypatch):
     assert client.delete_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123") is True
     assert MuseClient._is_session_missing_error(GatewayError(500, '{"error":{"code":"dependency_not_found"}}')) is False
     assert MuseClient._is_session_missing_error(GatewayError(404, '{"error":{"code":"not_found"}}')) is True
+
+
+def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
+    calls = []
+    pending_items = [
+        {
+            "approval_id": "ap-target",
+            "status": "pending",
+            "action_label": "Upload a file and create a public link",
+            "display_name": "Muse storage",
+            "short_explanation": "Upload video from side chat",
+            "payload_preview": "File: demo.mp4",
+            "decision_options": ["allow_once", "allow_always", "deny", "deny_always"],
+            "requested_at_ms": 1700000001000,
+            "runtime_request_trace": {"thread_id": "s-123"},
+        },
+        {
+            "approval_id": "ap-main-chat",
+            "status": "pending",
+            "action_label": "Send email",
+            "decision_options": ["allow_once", "deny"],
+            "runtime_request_trace": {"thread_id": None},
+        },
+        {
+            "approval_id": "ap-other-side",
+            "status": "pending",
+            "action_label": "Run tool",
+            "decision_options": ["allow_once", "deny"],
+            "runtime_request_trace": {"thread_id": "s-other"},
+        },
+    ]
+
+    class FakeGw:
+        def __init__(self, *_a, **_kw):
+            self.delete_attempt = 0
+
+        def call_json(self, method, path_params=None, body=None, query=None, timeout=30):
+            calls.append((method, path_params, body))
+            if method == "chat.history":
+                return {"chat_events": [{"seq": 1, "event_name": "message.user"}]}
+            if method == "egress.approvals":
+                if approvals_mode == "err":
+                    raise GatewayError(500, "sentinel error")
+                return {"pending": list(pending_items)}
+            if method == "egress.approval.decide":
+                aid = (path_params or {}).get("approval_id")
+                pending_items[:] = [p for p in pending_items if p["approval_id"] != aid]
+                return {"approval": {"approval_id": aid}}
+            if method == "chat.cancel":
+                return {"cancelled": True}
+            if method == "session.delete":
+                if del_mode == "conflict_then_ok":
+                    self.delete_attempt += 1
+                    if self.delete_attempt == 1:
+                        raise GatewayError(
+                            -1, "api error: {'code': 'conflict', 'message': 'active run'}"
+                        )
+                    return {"deleted": True}
+                if del_mode == "non_conflict_500":
+                    raise GatewayError(500, '{"error":{"code":"internal_error"}}')
+                return {"deleted": True}
+            return {}
+
+        def close(self):
+            pass
+
+    approvals_mode = "ok"
+    del_mode = "conflict_then_ok"
+    monkeypatch.setattr(muse_client, "Gateway", FakeGw)
+    monkeypatch.setattr(muse_client.time, "sleep", lambda _s: None)
+    client = MuseClient()
+
+    # 1. History + strictly scoped approvals (never Main Chat or other side chat, never *_always)
+    evs, apps = client.fetch_test_history_with_approvals_sync(
+        "hatch_sess=x", "vm-1", "at", "ht", "s-123"
+    )
+    assert len(evs) == 1
+    assert len(apps) == 1
+    assert apps[0]["approval_id"] == "ap-target"
+    assert apps[0]["decision_options"] == ["allow_once", "deny"]
+    assert apps[0]["reason"] == "Upload video from side chat"
+
+    # Sentinel error during history polling degrades cleanly to empty approvals
+    approvals_mode = "err"
+    evs2, apps2 = client.fetch_test_history_with_approvals_sync(
+        "hatch_sess=x", "vm-1", "at", "ht", "s-123"
+    )
+    assert len(evs2) == 1 and apps2 == []
+    approvals_mode = "ok"
+
+    # 2. decide_test_approval_sync enforces strict session ownership and valid decisions
+    calls.clear()
+    with pytest.raises(ApprovalNotFoundError):
+        client.decide_test_approval_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-main-chat", "allow_once")
+    with pytest.raises(ApprovalNotFoundError):
+        client.decide_test_approval_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-other-side", "deny")
+    with pytest.raises(ValueError):
+        client.decide_test_approval_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-target", "allow_always")
+    assert not any(c[0] == "egress.approval.decide" for c in calls)
+
+    res_dec = client.decide_test_approval_sync(
+        "hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-target", "allow_once"
+    )
+    assert res_dec == {"approval_id": "ap-target", "decision": "allow_once", "ok": True}
+    assert ("egress.approval.decide", {"approval_id": "ap-target"}, {"approval_id": "ap-target", "decision": "allow_once"}) in calls
+
+    # 3. delete_test_session_sync unblocks active/approval-gated run via scoped deny + chat.cancel + retry
+    pending_items.append(
+        {
+            "approval_id": "ap-stuck-2",
+            "status": "pending",
+            "action_label": "Upload",
+            "decision_options": ["allow_once", "deny"],
+            "runtime_request_trace": {"thread_id": "s-123"},
+        }
+    )
+    calls.clear()
+    assert client.delete_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123") is True
+    assert ("egress.approval.decide", {"approval_id": "ap-stuck-2"}, {"approval_id": "ap-stuck-2", "decision": "deny"}) in calls
+    # Never denied Main Chat or other session's approvals!
+    assert not any(
+        c[0] == "egress.approval.decide" and (c[1] or {}).get("approval_id") in ("ap-main-chat", "ap-other-side")
+        for c in calls
+    )
+    assert ("chat.cancel", None, {"session_id": "s-123"}) in calls
+    assert sum(1 for c in calls if c[0] == "session.delete") == 2
+
+    # Non-conflict 500 error raises TransientGatewayError immediately without calling chat.cancel
+    calls.clear()
+    del_mode = "non_conflict_500"
+    with pytest.raises(TransientGatewayError):
+        client.delete_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123")
+    assert not any(c[0] == "chat.cancel" for c in calls)
 
 
 # -- Service State Machine, Burst, Auto-Wake, Prompt, Sweeper -----------------
@@ -594,10 +764,12 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=3" in ui.text
-        assert "/static/app.js?v=3" in ui.text
+        assert "/static/styles.css?v=4" in ui.text
+        assert "/static/app.js?v=4" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
+        assert "Approval required" in ui.text
+        assert "Allow once" in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
         assert "cdn.jsdelivr.net" not in ui.text
 
@@ -652,6 +824,52 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert bad_len.status_code == 422
         assert bad_len.headers.get("cache-control") == "no-store"
         assert "SECRET_OVERSIZED" not in bad_len.text
+
+        # Pending approvals appear in /history and /approvals/{id}/decide handles them securely
+        stub.approvals_by_session["sess-1"] = [
+            {
+                "approval_id": "ap-ui-1",
+                "action_label": "Upload file",
+                "display_name": "Muse storage",
+                "reason": "SECRET_APPROVAL_REASON",
+                "preview": "File: demo.mp4",
+                "decision_options": ["allow_once", "deny"],
+            }
+        ]
+        h_ap = client.get(f"/api/test-chat/{chat_id}/history")
+        assert h_ap.status_code == 200
+        assert h_ap.headers.get("cache-control") == "no-store"
+        assert len(h_ap.json()["pending_approvals"]) == 1
+        assert h_ap.json()["pending_approvals"][0]["approval_id"] == "ap-ui-1"
+
+        # Invalid decision rejected cleanly with sanitized 422 + no-store
+        bad_dec = client.post(
+            f"/api/test-chat/{chat_id}/approvals/ap-ui-1/decide",
+            json={"decision": "allow_always"},
+        )
+        assert bad_dec.status_code == 422
+        assert bad_dec.headers.get("cache-control") == "no-store"
+        assert "allow_always" not in bad_dec.text
+
+        # Unknown / cross-session approval returns 404 + no-store
+        miss_dec = client.post(
+            f"/api/test-chat/{chat_id}/approvals/ap-missing/decide",
+            json={"decision": "allow_once"},
+        )
+        assert miss_dec.status_code == 404
+        assert miss_dec.headers.get("cache-control") == "no-store"
+
+        # Valid decision succeeds with no-store, clears pending approval, zero SQLite approval persistence
+        ok_dec = client.post(
+            f"/api/test-chat/{chat_id}/approvals/ap-ui-1/decide",
+            json={"decision": "allow_once"},
+        )
+        assert ok_dec.status_code == 200
+        assert ok_dec.headers.get("cache-control") == "no-store"
+        assert ok_dec.json()["ok"] is True
+        assert app.state.db.get_test_chat_session(chat_id) is not None
+        assert "SECRET_APPROVAL_REASON" not in json.dumps(app.state.db.get_test_chat_session(chat_id))
+        assert client.get(f"/api/test-chat/{chat_id}/history").json()["pending_approvals"] == []
 
         # When remote delete fails temporarily, DELETE returns 202, GET /history is rejected (409), and system shows pending_cleanup=1
         stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("503"))

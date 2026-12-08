@@ -27,6 +27,8 @@ from .models import (
     BulkImportResult,
     CookieUpdate,
     SystemStatusPublic,
+    TestChatApprovalDecideRequest,
+    TestChatApprovalDecideResponse,
     TestChatCloseResponse,
     TestChatCreateRequest,
     TestChatCreateResponse,
@@ -36,6 +38,7 @@ from .models import (
     WakeAllStatusPublic,
 )
 from .muse_client import (
+    ApprovalNotFoundError,
     CookieExpiredError,
     MuseClient,
     RateLimitError,
@@ -296,6 +299,36 @@ def create_app(
             raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
         except RateLimitError as exc:
             raise HTTPException(status_code=429, detail="Muse rate limited; try again shortly") from exc
+        except (VmSleepingError, TransientGatewayError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+    @app.post(
+        "/api/test-chat/{chat_id}/approvals/{approval_id}/decide",
+        response_model=TestChatApprovalDecideResponse,
+    )
+    async def decide_test_chat_approval(
+        chat_id: str,
+        approval_id: str,
+        payload: TestChatApprovalDecideRequest,
+        response: Response,
+    ) -> TestChatApprovalDecideResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.decide_test_chat_approval(
+                chat_id, approval_id, payload.decision
+            )
+        except (AccountNotFoundError, TestChatNotFoundError, ApprovalNotFoundError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Test chat or approval not found"
+            ) from exc
+        except (TestChatInvalidStateError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429, detail="Muse rate limited; try again shortly"
+            ) from exc
         except (VmSleepingError, TransientGatewayError) as exc:
             raise HTTPException(status_code=502, detail="Muse gateway error") from exc
 
