@@ -203,6 +203,23 @@ class TestChatSendResponse(BaseModel):
     detail: str | None = None
 
 
+class TestChatMediaPublic(BaseModel):
+    media_id: str
+    kind: Literal["image", "video", "audio", "file"]
+    label: str
+    mime: str | None = None
+    byte_len: int | None = None
+    url: str
+
+
+class TestChatLinkCardPublic(BaseModel):
+    title: str
+    subtitle: str | None = None
+    url: str | None = None
+    status: str | None = None
+    media_kind: Literal["image", "video", "audio"] | None = None
+
+
 class TestChatMessagePublic(BaseModel):
     seq: int | None = None
     id: str | None = None
@@ -211,6 +228,8 @@ class TestChatMessagePublic(BaseModel):
     at_ms: int | None = None
     final: bool = True
     media_badges: list[str] = Field(default_factory=list)
+    media: list[TestChatMediaPublic] = Field(default_factory=list)
+    cards: list[TestChatLinkCardPublic] = Field(default_factory=list)
     reactions: list[str] = Field(default_factory=list)
 
 

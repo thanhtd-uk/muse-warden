@@ -491,6 +491,145 @@ button.ghost-btn:hover {
   border: 1px solid var(--border);
   font-size: 11px;
   color: #79c0ff;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.chat-media-wrap,
+.chat-cards-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.chat-media-img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  object-fit: contain;
+}
+
+.chat-media-video {
+  display: block;
+  width: 100%;
+  max-height: 280px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #000;
+}
+
+.chat-media-audio {
+  display: block;
+  width: 100%;
+  min-width: 240px;
+  height: 36px;
+}
+
+.chat-media-caption {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 11px;
+}
+
+.chat-media-dl,
+.btn-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.btn-link {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+.btn-link:hover {
+  background: #293240;
+  border-color: #484f58;
+}
+
+.chat-media-dl:hover {
+  text-decoration: underline;
+}
+
+.chat-media-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.chat-media-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chat-media-card-title {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.chat-media-card-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chat-card-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  text-decoration: none;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.chat-link-card:hover {
+  border-color: var(--accent);
+  background: #131c28;
+}
+
+.chat-link-title {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.chat-link-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .chat-reactions {

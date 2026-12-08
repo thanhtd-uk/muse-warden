@@ -88,6 +88,7 @@ document.addEventListener("alpine:init", () => {
       traceStartedAt: 0,
       traceSteps: [],
       showTimeline: false,
+      mediaBlobs: {},
     },
 
     async init() {
@@ -451,6 +452,8 @@ document.addEventListener("alpine:init", () => {
       const server = this.chatState.serverMessages || [];
       const out = server.map((m, idx) => ({
         ...m,
+        media: m.media || [],
+        cards: m.cards || [],
         reactions: m.reactions || [],
         _key: `srv-${m.seq ?? idx}-${m.role}`,
         _localStatus: null,
@@ -486,6 +489,8 @@ document.addEventListener("alpine:init", () => {
             at_ms: sm.at_ms || Date.now(),
             final: false,
             media_badges: [],
+            media: [],
+            cards: [],
             reactions: [],
             _key: `stream-${sm.id || sm.seq || "live"}`,
             _localStatus: null,
@@ -504,6 +509,8 @@ document.addEventListener("alpine:init", () => {
           text: lm.text,
           final: true,
           media_badges: [],
+          media: [],
+          cards: [],
           reactions: [],
           _key: `loc-${lm.localId}`,
           _localStatus: lm.status,
@@ -516,6 +523,7 @@ document.addEventListener("alpine:init", () => {
 
     resetChatState(accountId = "", open = true) {
       this.stopChatTimers();
+      this.revokeChatMediaBlobs();
       const nextGen = (this.chatState.gen || 0) + 1;
       this.chatState = {
         gen: nextGen,
@@ -558,6 +566,7 @@ document.addEventListener("alpine:init", () => {
         traceStartedAt: 0,
         traceSteps: [],
         showTimeline: false,
+        mediaBlobs: {},
       };
     },
 
@@ -579,6 +588,64 @@ document.addEventListener("alpine:init", () => {
       this.chatState.errorMsg = "";
       this.chatState.chatId = null;
       this.chatState.deleted = false;
+    },
+
+    fmtBytes(bytes) {
+      if (bytes == null || !Number.isFinite(bytes)) return "";
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    },
+
+    revokeChatMediaBlobs() {
+      const blobs = this.chatState.mediaBlobs || {};
+      for (const entry of Object.values(blobs)) {
+        if (entry && entry.url) {
+          try { URL.revokeObjectURL(entry.url); } catch (_) {}
+        }
+      }
+      this.chatState.mediaBlobs = {};
+    },
+
+    async loadChatMediaBlob(item) {
+      if (!item || !item.media_id || !item.url) return;
+      const cur = (this.chatState.mediaBlobs || {})[item.media_id];
+      if (cur && (cur.loading || cur.url)) return;
+      if (!this.chatState.open || this.chatState.closing) return;
+      const myGen = this.chatState.gen;
+      this.chatState.mediaBlobs = {
+        ...(this.chatState.mediaBlobs || {}),
+        [item.media_id]: { url: null, loading: true, error: "" },
+      };
+      this.pushChatTrace(`Loading ${item.kind}: ${item.label}…`, "info");
+      try {
+        const res = await fetch(item.url, { credentials: "same-origin" });
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const j = await res.json();
+            if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+          } catch (_) {}
+          throw new Error(detail);
+        }
+        const blob = await res.blob();
+        if (myGen !== this.chatState.gen || !this.chatState.open || this.chatState.closing) {
+          return;
+        }
+        const blobUrl = URL.createObjectURL(blob);
+        this.chatState.mediaBlobs = {
+          ...(this.chatState.mediaBlobs || {}),
+          [item.media_id]: { url: blobUrl, loading: false, error: "" },
+        };
+        this.pushChatTrace(`Ready: ${item.label}`, "ok");
+        this.scrollChatToBottom();
+      } catch (err) {
+        if (myGen !== this.chatState.gen || !this.chatState.open) return;
+        this.chatState.mediaBlobs = {
+          ...(this.chatState.mediaBlobs || {}),
+          [item.media_id]: { url: null, loading: false, error: err.message || "Load failed" },
+        };
+      }
     },
 
     stopChatTimers() {
@@ -1044,7 +1111,10 @@ document.addEventListener("alpine:init", () => {
           .map((a) => `${a.approval_id}:${(a.decision_options || []).join(",")}`)
           .join("|");
         const sig = msgs
-          .map((m) => `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}:${(m.reactions || []).join(",")}`)
+          .map(
+            (m) =>
+              `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}:${(m.media || []).map((x) => x.media_id).join(",")}:${(m.cards || []).map((c) => `${c.title}|${c.url || ""}`).join(",")}:${(m.reactions || []).join(",")}`
+          )
           .join("|");
         let changed = false;
         if (sig !== this.chatState.lastSignature) {
@@ -1257,6 +1327,7 @@ document.addEventListener("alpine:init", () => {
 
     cleanupTestChatOnUnload() {
       this.closeTestChatStream();
+      this.revokeChatMediaBlobs();
       if (!this.chatState.open || !this.chatState.chatId || this.chatState.deleted) return;
       try {
         fetch(`/api/test-chat/${encodeURIComponent(this.chatState.chatId)}`, {

@@ -23,12 +23,18 @@ from muse_warden.muse_client import (
     CookieExpiredError,
     GatewayUpgradeAuthError,
     GatewayWakeNeededError,
+    MediaNotFoundError,
+    MediaTooLargeError,
     MuseClient,
     SendDeliveryUnknownError,
     SessionNotFoundError,
     SessionStartUnknownError,
     TransientGatewayError,
+    classify_media_kind,
+    detect_public_media_kind,
     normalize_reaction_emojis,
+    safe_media_content_type,
+    sanitize_external_url,
 )
 from muse_warden.service import MuseAccountService
 from muse_warden.service import TestChatCleanupPendingError as _TestChatCleanupPendingError
@@ -50,6 +56,7 @@ class StubChatClient:
         self.hatch_calls = 0
         self.events_by_session: dict[str, list[dict]] = {}
         self.approvals_by_session: dict[str, list[dict]] = {}
+        self.media_by_ref: dict[str, tuple[str, bytes]] = {}
         self.stream_events: list[tuple[str, dict]] = []
         self.next_seq = 1
         self.start_behavior = None
@@ -58,6 +65,7 @@ class StubChatClient:
         self.delete_behavior = None
         self.decide_behavior = None
         self.stream_behavior = None
+        self.media_behavior = None
 
     def fetch_access_token(self, cookies, timeout=None):
         if "expired" in cookies:
@@ -206,6 +214,34 @@ class StubChatClient:
             if stop_event.is_set():
                 break
             on_event(name, dict(payload))
+
+    def stream_test_media_sync(
+        self,
+        cookies,
+        vm_id,
+        access_token,
+        hatch_token,
+        sandbox_ref,
+        stop_event,
+        on_headers,
+        on_chunk,
+        *,
+        max_bytes=50 * 1024 * 1024,
+        fallback_mime=None,
+        timeout_sec=120.0,
+    ):
+        if self.media_behavior:
+            return self.media_behavior(
+                sandbox_ref, stop_event, on_headers, on_chunk, max_bytes=max_bytes
+            )
+        entry = self.media_by_ref.get(sandbox_ref)
+        if not entry:
+            raise MediaNotFoundError(f"Media `{sandbox_ref}` not found")
+        ct, payload = entry
+        if len(payload) > max_bytes:
+            raise MediaTooLargeError("Too large")
+        on_headers(ct or fallback_mime or "application/octet-stream", len(payload))
+        on_chunk(payload)
 
 
 def _build_service(tmp_path, client=None, idle_ttl=900):
@@ -627,6 +663,127 @@ def test_normalize_reactions_subscribe_scoping_and_stream_reader(monkeypatch):
     assert collected[2][1]["text"] == "Hi!"
 
 
+def test_media_classification_safety_and_noise_media_streamer(monkeypatch):
+    # 1. Safety & classification helpers
+    assert classify_media_kind(None, None, "sandbox://workspace/out.MP4?v=1") == "video"
+    assert classify_media_kind(None, "audio/mpeg", "sandbox://workspace/clip.bin") == "audio"
+    assert classify_media_kind(None, "image/svg+xml", "sandbox://workspace/bad.svg") == "file"
+
+    assert safe_media_content_type("image/png", "a.png") == ("image/png", True)
+    assert safe_media_content_type("video/mp4; codecs=avc1", "v.mp4") == ("video/mp4", True)
+    assert safe_media_content_type("audio/mpeg", "a.mp3") == ("audio/mpeg", True)
+    assert safe_media_content_type("image/svg+xml", "bad.svg") == ("application/octet-stream", False)
+    assert safe_media_content_type("text/html", "evil.html") == ("application/octet-stream", False)
+
+    assert sanitize_external_url("https://muse.ai/files/demo.mp4") == "https://muse.ai/files/demo.mp4"
+    assert sanitize_external_url("javascript:alert(1)") is None
+    assert sanitize_external_url("data:text/html,hi") is None
+
+    assert detect_public_media_kind("https://muse.ai/files/abc/demo.mp4") == "video"
+    assert detect_public_media_kind("https://cdn.muse.ai/files/a.mp3") == "audio"
+    assert detect_public_media_kind("https://muse.ai/files/pic.webp") == "image"
+    assert detect_public_media_kind("https://example.com/demo.mp4") is None
+
+    # 2. stream_test_media_sync reads headers + multi-chunk binary, handles 404 and size limit
+    class FakeMediaGw:
+        def __init__(self, *_a, **_kw):
+            self.closed = False
+            self.step = 0
+            self.opened = []
+
+        def _open(self, method, route=None, **_kw):
+            self.opened.append((method, route))
+            return 21
+
+        def _read_frame(self, deadline=None):
+            self.step += 1
+            if mode == "404":
+                return SimpleNamespace(
+                    stream_id=21,
+                    WhichOneof=lambda _k: "response",
+                    response=SimpleNamespace(status=404, headers=[], body=b"missing", end_body=True),
+                )
+            if self.step == 1:
+                hdrs = [
+                    SimpleNamespace(key="Content-Type", value="audio/mpeg"),
+                    SimpleNamespace(key="Content-Length", value="10"),
+                ]
+                return SimpleNamespace(
+                    stream_id=21,
+                    WhichOneof=lambda _k: "response",
+                    response=SimpleNamespace(status=200, headers=hdrs, body=b"ID3__", end_body=False),
+                )
+            if self.step == 2:
+                return SimpleNamespace(
+                    stream_id=21,
+                    WhichOneof=lambda _k: "body_chunk",
+                    body_chunk=SimpleNamespace(data=b"AUDIO", end_body=True),
+                )
+            raise TimeoutError("done")
+
+        def close(self):
+            self.closed = True
+
+    mode = "ok"
+    gw_holder = []
+
+    def fake_gw(*_a, **_kw):
+        g = FakeMediaGw()
+        gw_holder.append(g)
+        return g
+
+    monkeypatch.setattr(muse_client, "Gateway", fake_gw)
+    client = MuseClient()
+    got_hdrs = []
+    got_bytes = []
+    client.stream_test_media_sync(
+        "hatch_sess=x",
+        "vm-1",
+        "at",
+        "ht",
+        "sandbox://workspace/clip.mp3",
+        threading.Event(),
+        lambda ct, cl: got_hdrs.append((ct, cl)),
+        lambda data: got_bytes.append(data),
+    )
+    assert got_hdrs == [("audio/mpeg", 10)]
+    assert b"".join(got_bytes) == b"ID3__AUDIO"
+    assert gw_holder[0].opened[0][1]["path"] == "/media/raw/workspace/clip.mp3"
+    assert gw_holder[0].closed is True
+
+    # Oversize raises MediaTooLargeError and closes Gateway
+    gw_holder.clear()
+    with pytest.raises(MediaTooLargeError):
+        client.stream_test_media_sync(
+            "hatch_sess=x",
+            "vm-1",
+            "at",
+            "ht",
+            "sandbox://workspace/clip.mp3",
+            threading.Event(),
+            lambda *_a: None,
+            lambda *_a: None,
+            max_bytes=5,
+        )
+    assert gw_holder[0].closed is True
+
+    # 404 raises MediaNotFoundError and closes Gateway
+    mode = "404"
+    gw_holder.clear()
+    with pytest.raises(MediaNotFoundError):
+        client.stream_test_media_sync(
+            "hatch_sess=x",
+            "vm-1",
+            "at",
+            "ht",
+            "sandbox://workspace/missing.mp3",
+            threading.Event(),
+            lambda *_a: None,
+            lambda *_a: None,
+        )
+    assert gw_holder[0].closed is True
+
+
 # -- Service State Machine, Burst, Auto-Wake, Prompt, Sweeper -----------------
 
 
@@ -706,21 +863,25 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
         assert user_msgs[1].text == "first msg"
         assert "[Session Instructions]" in user_msgs[2].text  # preserved verbatim!
         assert user_msgs[2].reactions == ["👍"]
-        pres_msgs = [m for m in hist.messages if m.media_badges]
+        pres_msgs = [m for m in hist.messages if m.media]
         assert len(pres_msgs) == 1
-        assert "preview unavailable in Test Chat (chart.png)" in pres_msgs[0].media_badges[0]
+        assert pres_msgs[0].media[0].kind == "image"
+        assert pres_msgs[0].media[0].label == "chart.png"
+        assert pres_msgs[0].media[0].url.startswith(f"/api/test-chat/{tc.chat_id}/media/")
+        assert tc.chat_id in svc._test_chat_media
 
         # Verify ZERO chat content or prompt stored anywhere in SQLite
         raw_dump = json.dumps(db.get_test_chat_session(tc.chat_id))
         assert "Be concise" not in raw_dump
         assert "first msg" not in raw_dump
 
-        # Close deletes both Muse side chat and DB row, and clears RAM
+        # Close deletes both Muse side chat and DB row, and clears RAM (including media registry!)
         closed = await svc.close_test_chat(tc.chat_id)
         assert closed.deleted is True
         assert stub.delete_calls == [("vm-tc", "sess-1", 12.0)]
         assert db.get_test_chat_session(tc.chat_id) is None
         assert tc.chat_id not in svc._test_chat_prompts
+        assert tc.chat_id not in svc._test_chat_media
 
         # Zero trace in account_events!
         assert len(db.list_events(acc.id, limit=200)) == events_before
@@ -972,14 +1133,16 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=5" in ui.text
-        assert "/static/app.js?v=5" in ui.text
+        assert "/static/styles.css?v=6" in ui.text
+        assert "/static/app.js?v=6" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
         assert "Approval required" in ui.text
         assert "Allow once" in ui.text
         assert "chat-timeline" in ui.text
         assert "chat-reactions" in ui.text
+        assert "chat-media-wrap" in ui.text
+        assert "loadChatMediaBlob" in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
         assert "cdn.jsdelivr.net" not in ui.text
 
@@ -1106,6 +1269,104 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert miss_stream.status_code == 404
         assert miss_stream.headers.get("cache-control") == "no-store"
 
+        # Inline sandbox media (image, video, audio) + clickable Link Cards (with XSS URI stripped)
+        stub.media_by_ref = {
+            "sandbox://workspace/chart.png": ("image/png", b"\x89PNG\r\n\x1a\nIMG"),
+            "sandbox://workspace/clip.mp4": ("video/mp4", b"\x00\x00\x00 ftypMP4"),
+            "sandbox://workspace/voice.mp3": ("audio/mpeg", b"ID3AUDIOBYTES"),
+        }
+        stub.events_by_session["sess-1"].extend(
+            [
+                {
+                    "seq": 50,
+                    "event_name": "delta.presentation",
+                    "payload": {
+                        "role": "assistant",
+                        "message_id": "p-media-1",
+                        "kind": "image",
+                        "data": {
+                            "images": [
+                                {"path": "sandbox://workspace/chart.png", "label": "chart.png", "mime": "image/png", "byte_len": 11},
+                            ],
+                            "videos": [
+                                {"path": "sandbox://workspace/clip.mp4", "label": "clip.mp4", "mime": "video/mp4", "byte_len": 15},
+                            ],
+                        },
+                    },
+                },
+                {
+                    "seq": 51,
+                    "event_name": "delta.presentation",
+                    "payload": {
+                        "role": "assistant",
+                        "message_id": "p-media-2",
+                        "kind": "file",
+                        "data": {
+                            "file": {"path": "sandbox://workspace/voice.mp3", "label": "voice.mp3", "mime": "audio/mpeg", "byte_len": 13},
+                        },
+                    },
+                },
+                {
+                    "seq": 52,
+                    "event_name": "delta.presentation",
+                    "payload": {
+                        "role": "assistant",
+                        "message_id": "p-link-ok",
+                        "kind": "external_link",
+                        "data": {"url": "https://muse.ai/files/u1/demo.mp4"},
+                        "display_text": "[Xem video](https://muse.ai/files/u1/demo.mp4)",
+                    },
+                },
+                {
+                    "seq": 53,
+                    "event_name": "delta.presentation",
+                    "payload": {
+                        "role": "assistant",
+                        "message_id": "p-link-xss",
+                        "kind": "external_link",
+                        "data": {"url": "javascript:alert(1)"},
+                        "display_text": "Unsafe link",
+                    },
+                },
+            ]
+        )
+
+        h_media = client.get(f"/api/test-chat/{chat_id}/history")
+        assert h_media.status_code == 200
+        h_msgs = h_media.json()["messages"]
+        all_media = [item for m in h_msgs for item in m.get("media", [])]
+        assert [(x["kind"], x["label"]) for x in all_media] == [
+            ("image", "chart.png"),
+            ("video", "clip.mp4"),
+            ("audio", "voice.mp3"),
+        ]
+        all_cards = [c for m in h_msgs for c in m.get("cards", [])]
+        assert len(all_cards) == 2
+        assert all_cards[0]["url"] == "https://muse.ai/files/u1/demo.mp4"
+        assert all_cards[0]["media_kind"] == "video"
+        assert all_cards[1]["url"] is None
+
+        # Stream each media type & verify strict security headers + ?download=1 + 404 on unregistered ID
+        for item, expected_bytes, expected_ct in (
+            (all_media[0], b"\x89PNG\r\n\x1a\nIMG", "image/png"),
+            (all_media[1], b"\x00\x00\x00 ftypMP4", "video/mp4"),
+            (all_media[2], b"ID3AUDIOBYTES", "audio/mpeg"),
+        ):
+            r_m = client.get(item["url"])
+            assert r_m.status_code == 200
+            assert r_m.content == expected_bytes
+            assert r_m.headers.get("content-type", "").startswith(expected_ct)
+            assert r_m.headers.get("cache-control") == "no-store"
+            assert r_m.headers.get("x-content-type-options") == "nosniff"
+            assert "sandbox" in (r_m.headers.get("content-security-policy") or "")
+            assert r_m.headers.get("content-disposition", "").startswith("inline;")
+
+        r_dl = client.get(all_media[1]["url"] + "?download=1")
+        assert r_dl.status_code == 200
+        assert r_dl.headers.get("content-disposition", "").startswith("attachment;")
+
+        assert client.get(f"/api/test-chat/{chat_id}/media/doesnotexist").status_code == 404
+
         # When remote delete fails temporarily, DELETE returns 202, GET /history is rejected (409), and system shows pending_cleanup=1
         stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("503"))
         d_pending = client.delete(f"/api/test-chat/{chat_id}")
@@ -1117,9 +1378,11 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 1
         assert client.delete(f"/api/accounts/{acc['id']}").status_code == 409
 
-        # When remote delete recovers, DELETE returns 200 and pending count returns to 0
+        # When remote delete recovers, DELETE returns 200 and pending count returns to 0 + RAM media wiped
         stub.delete_behavior = None
         d_ok = client.delete(f"/api/test-chat/{chat_id}")
         assert d_ok.status_code == 200
         assert d_ok.json()["deleted"] is True
         assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 0
+        assert app.state.service._test_chat_media == {}
+        assert client.get(all_media[0]["url"]).status_code == 404

@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -353,6 +353,127 @@
             <div class="chat-text" x-show="msg.text || msg._streaming">
               <span x-text="msg.text"></span><span class="stream-cursor" x-show="msg._streaming" aria-hidden="true"></span>
             </div>
+
+            <div class="chat-media-wrap" x-show="(msg.media || []).length > 0">
+              <template x-for="item in (msg.media || [])" :key="item.media_id">
+                <div class="chat-media-item">
+                  <template x-if="item.kind === 'image'">
+                    <div>
+                      <a :href="item.url" target="_blank" rel="noopener noreferrer">
+                        <img class="chat-media-img" :src="item.url" :alt="item.label" loading="lazy" />
+                      </a>
+                      <div class="chat-media-caption">
+                        <span class="muted" x-text="item.label + (item.byte_len ? ' · ' + fmtBytes(item.byte_len) : '')"></span>
+                        <a class="chat-media-dl" :href="item.url + '?download=1'" :download="item.label">Download</a>
+                      </div>
+                    </div>
+                  </template>
+                  <template x-if="item.kind === 'video'">
+                    <div>
+                      <template x-if="chatState.mediaBlobs[item.media_id]?.url">
+                        <div>
+                          <video class="chat-media-video" controls playsinline :src="chatState.mediaBlobs[item.media_id].url"></video>
+                          <div class="chat-media-caption">
+                            <span class="muted" x-text="item.label"></span>
+                            <a class="chat-media-dl" :href="item.url + '?download=1'" :download="item.label">Download</a>
+                          </div>
+                        </div>
+                      </template>
+                      <template x-if="!chatState.mediaBlobs[item.media_id]?.url">
+                        <div class="chat-media-card">
+                          <div class="chat-media-card-info">
+                            <span class="chat-media-card-title" x-text="'🎬 ' + item.label"></span>
+                            <span class="muted" x-show="item.byte_len" x-text="fmtBytes(item.byte_len)"></span>
+                            <span class="muted" style="color:#ff7b72;" x-show="chatState.mediaBlobs[item.media_id]?.error" x-text="chatState.mediaBlobs[item.media_id]?.error"></span>
+                          </div>
+                          <div class="chat-media-card-btns">
+                            <button
+                              class="sm primary"
+                              type="button"
+                              :disabled="chatState.mediaBlobs[item.media_id]?.loading"
+                              @click="loadChatMediaBlob(item)"
+                              x-text="chatState.mediaBlobs[item.media_id]?.loading ? 'Loading…' : 'Load &amp; Play'"
+                            ></button>
+                            <a class="sm btn-link" :href="item.url + '?download=1'" :download="item.label">Save</a>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                  <template x-if="item.kind === 'audio'">
+                    <div>
+                      <template x-if="chatState.mediaBlobs[item.media_id]?.url">
+                        <div>
+                          <audio class="chat-media-audio" controls :src="chatState.mediaBlobs[item.media_id].url"></audio>
+                          <div class="chat-media-caption">
+                            <span class="muted" x-text="item.label"></span>
+                            <a class="chat-media-dl" :href="item.url + '?download=1'" :download="item.label">Download</a>
+                          </div>
+                        </div>
+                      </template>
+                      <template x-if="!chatState.mediaBlobs[item.media_id]?.url">
+                        <div class="chat-media-card">
+                          <div class="chat-media-card-info">
+                            <span class="chat-media-card-title" x-text="'🎵 ' + item.label"></span>
+                            <span class="muted" x-show="item.byte_len" x-text="fmtBytes(item.byte_len)"></span>
+                            <span class="muted" style="color:#ff7b72;" x-show="chatState.mediaBlobs[item.media_id]?.error" x-text="chatState.mediaBlobs[item.media_id]?.error"></span>
+                          </div>
+                          <div class="chat-media-card-btns">
+                            <button
+                              class="sm primary"
+                              type="button"
+                              :disabled="chatState.mediaBlobs[item.media_id]?.loading"
+                              @click="loadChatMediaBlob(item)"
+                              x-text="chatState.mediaBlobs[item.media_id]?.loading ? 'Loading…' : 'Load &amp; Play'"
+                            ></button>
+                            <a class="sm btn-link" :href="item.url + '?download=1'" :download="item.label">Save</a>
+                          </div>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                  <template x-if="item.kind === 'file'">
+                    <div class="chat-media-card">
+                      <div class="chat-media-card-info">
+                        <span class="chat-media-card-title" x-text="'📎 ' + item.label"></span>
+                        <span class="muted" x-show="item.byte_len" x-text="fmtBytes(item.byte_len)"></span>
+                      </div>
+                      <div class="chat-media-card-btns">
+                        <a class="sm btn-link" :href="item.url + '?download=1'" :download="item.label">Download</a>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
+
+            <div class="chat-cards-wrap" x-show="(msg.cards || []).length > 0">
+              <template x-for="(card, cIdx) in (msg.cards || [])" :key="cIdx">
+                <div class="chat-card-block">
+                  <template x-if="card.url && card.media_kind === 'image'">
+                    <a :href="card.url" target="_blank" rel="noopener noreferrer">
+                      <img class="chat-media-img" :src="card.url" :alt="card.title" loading="lazy" />
+                    </a>
+                  </template>
+                  <template x-if="card.url && card.media_kind === 'video'">
+                    <video class="chat-media-video" controls preload="metadata" playsinline :src="card.url"></video>
+                  </template>
+                  <template x-if="card.url && card.media_kind === 'audio'">
+                    <audio class="chat-media-audio" controls preload="metadata" :src="card.url"></audio>
+                  </template>
+                  <template x-if="card.url">
+                    <a class="chat-link-card" :href="card.url" target="_blank" rel="noopener noreferrer">
+                      <span class="chat-link-title" x-text="card.title"></span>
+                      <span class="chat-link-sub" x-show="card.subtitle || card.status" x-text="[card.subtitle, card.status].filter(Boolean).join(' · ')"></span>
+                    </a>
+                  </template>
+                  <template x-if="!card.url">
+                    <div class="chat-badge" x-text="[card.title, card.status].filter(Boolean).join(' · ')"></div>
+                  </template>
+                </div>
+              </template>
+            </div>
+
             <template x-for="(badge, bIdx) in (msg.media_badges || [])" :key="bIdx">
               <div class="chat-badge" x-text="badge"></div>
             </template>

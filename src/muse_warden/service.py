@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import hashlib
 import json
 import logging
+import mimetypes
 import os
 import random
+import re
 import secrets
 import threading
 import time
@@ -41,6 +45,8 @@ from .models import (
     TestChatCloseResponse,
     TestChatCreateResponse,
     TestChatHistoryResponse,
+    TestChatLinkCardPublic,
+    TestChatMediaPublic,
     TestChatMessagePublic,
     TestChatSendResponse,
     TestChatState,
@@ -53,6 +59,8 @@ from .muse_client import (
     GatewayTimeoutError,
     GatewayUpgradeAuthError,
     GatewayWakeNeededError,
+    MediaNotFoundError,
+    MediaTooLargeError,
     MuseClient,
     RateLimitError,
     SendDeliveryUnknownError,
@@ -60,7 +68,11 @@ from .muse_client import (
     SessionStartUnknownError,
     TransientGatewayError,
     VmSleepingError,
+    classify_media_kind,
+    detect_public_media_kind,
     normalize_reaction_emojis,
+    safe_media_content_type,
+    sanitize_external_url,
 )
 from .runtime import AccountRuntime, AdaptiveLimiter, CircuitBreaker, apply_jitter, full_jitter_backoff
 from .sse import EventBroker
@@ -91,6 +103,15 @@ class _VolatilePromptState:
     wrapped_text: str
     bound_seq: int | None = None
     bound_message_id: str | None = None
+
+
+@dataclass
+class _VolatileMediaRef:
+    path: str
+    kind: str
+    mime: str | None
+    label: str
+    byte_len: int | None = None
 
 
 class MuseAccountService:
@@ -132,6 +153,10 @@ class MuseAccountService:
         self._active_test_chat_tasks: set[asyncio.Task[Any]] = set()
         self._test_chat_streams: dict[str, threading.Event] = {}
         self._max_test_chat_streams: int = 2
+        self._test_chat_media: dict[str, dict[str, _VolatileMediaRef]] = {}
+        self._test_chat_media_streams: dict[str, set[threading.Event]] = {}
+        self._max_test_chat_media_streams: int = 3
+        self._test_chat_media_max_bytes: int = 50 * 1024 * 1024
         self._wake_all_task: asyncio.Task[None] | None = None
         self._wake_all_cancel = asyncio.Event()
         self._wake_all_state = WakeAllStatusPublic(
@@ -157,10 +182,15 @@ class MuseAccountService:
         ev = self._test_chat_streams.pop(chat_id, None)
         if ev is not None:
             ev.set()
+        for mev in self._test_chat_media_streams.pop(chat_id, set()):
+            mev.set()
 
     async def shutdown(self) -> None:
-        for cid in list(self._test_chat_streams.keys()):
+        for cid in list(
+            set(self._test_chat_streams.keys()) | set(self._test_chat_media_streams.keys())
+        ):
             self._stop_test_chat_stream(cid)
+        self._test_chat_media.clear()
         if self._wake_all_task and not self._wake_all_task.done():
             self._wake_all_cancel.set()
             self._wake_all_task.cancel()
@@ -1612,6 +1642,7 @@ class MuseAccountService:
     def _clear_test_chat_ram(self, chat_id: str) -> None:
         self._test_chat_prompts.pop(chat_id, None)
         self._test_chat_first_sent.discard(chat_id)
+        self._test_chat_media.pop(chat_id, None)
 
     async def _run_shielded_test_chat(self, coro: Awaitable[Any]) -> Any:
         task: asyncio.Task[Any] = asyncio.create_task(coro)
@@ -2053,8 +2084,44 @@ class MuseAccountService:
                     expires_at=new_exp,
                 )
 
-    @staticmethod
+    def _register_test_chat_media(
+        self, chat_id: str, raw_file: dict[str, Any]
+    ) -> TestChatMediaPublic | None:
+        path = str(raw_file.get("path") or "").strip()
+        if not path or (not path.startswith("sandbox://") and "/media/raw/" not in path):
+            return None
+        media_id = hashlib.sha256(f"{chat_id}\0{path}".encode("utf-8")).hexdigest()[:16]
+        mime_raw = raw_file.get("mime")
+        mime = (
+            str(mime_raw).strip()[:120]
+            if isinstance(mime_raw, str) and mime_raw.strip()
+            else mimetypes.guess_type(path.split("?", 1)[0])[0]
+        )
+        kind = classify_media_kind(raw_file.get("kind"), mime, path)
+        fallback_name = os.path.basename(path.split("?", 1)[0]) or kind
+        label = str(raw_file.get("label") or fallback_name).strip()[:160]
+        bl_raw = raw_file.get("byte_len")
+        byte_len = int(bl_raw) if isinstance(bl_raw, (int, float)) and bl_raw >= 0 else None
+
+        bucket = self._test_chat_media.setdefault(chat_id, {})
+        if media_id not in bucket and len(bucket) >= 64:
+            oldest_key = next(iter(bucket))
+            bucket.pop(oldest_key, None)
+        bucket[media_id] = _VolatileMediaRef(
+            path=path, kind=kind, mime=mime, label=label, byte_len=byte_len
+        )
+        return TestChatMediaPublic(
+            media_id=media_id,
+            kind=kind,  # type: ignore[arg-type]
+            label=label,
+            mime=mime,
+            byte_len=byte_len,
+            url=f"/api/test-chat/{chat_id}/media/{media_id}",
+        )
+
     def _project_test_chat_messages(
+        self,
+        chat_id: str,
         raw_events: list[dict[str, Any]],
         prompt_state: _VolatilePromptState | None,
     ) -> list[TestChatMessagePublic]:
@@ -2073,14 +2140,30 @@ class MuseAccountService:
             seq = m.get("seq")
             text = m.get("text") or ""
             badges: list[str] = []
+            media_items: list[TestChatMediaPublic] = []
+            card_items: list[TestChatLinkCardPublic] = []
             for f in m.get("files") or []:
-                kind = str(f.get("kind") or "file").capitalize()
-                label = str(f.get("label") or os.path.basename(str(f.get("path") or "")) or "artifact")
-                badges.append(f"{kind} generated · preview unavailable in Test Chat ({label})")
+                registered = self._register_test_chat_media(chat_id, f)
+                if registered is not None:
+                    media_items.append(registered)
+                else:
+                    kind = str(f.get("kind") or "file").capitalize()
+                    label = str(f.get("label") or os.path.basename(str(f.get("path") or "")) or "artifact")
+                    badges.append(f"{kind} generated · preview unavailable in Test Chat ({label})")
             card = m.get("card")
             if isinstance(card, dict) and card.get("title"):
-                status = f" · {card['status']}" if card.get("status") else ""
-                badges.append(f"{card['title']}{status}")
+                safe_url = sanitize_external_url(card.get("url"))
+                subtitle_raw = card.get("subtitle")
+                status_raw = card.get("status")
+                card_items.append(
+                    TestChatLinkCardPublic(
+                        title=str(card["title"]).strip()[:240],
+                        subtitle=(str(subtitle_raw).strip()[:240] if subtitle_raw else None),
+                        url=safe_url,
+                        status=(str(status_raw).strip()[:60] if status_raw else None),
+                        media_kind=detect_public_media_kind(safe_url),  # type: ignore[arg-type]
+                    )
+                )
 
             if prompt_state is not None and role == "user":
                 matched = False
@@ -2099,7 +2182,7 @@ class MuseAccountService:
                 if matched:
                     text = prompt_state.original_text
 
-            if not text and not badges:
+            if not text and not media_items and not card_items and not badges:
                 continue
 
             ev_for_react = raw_by_seq.get(seq) if isinstance(seq, int) else None
@@ -2130,6 +2213,8 @@ class MuseAccountService:
                     at_ms=m.get("at_ms"),
                     final=bool(m.get("final", True)),
                     media_badges=badges,
+                    media=media_items,
+                    cards=card_items,
                     reactions=reactions,
                 )
             )
@@ -2247,7 +2332,7 @@ class MuseAccountService:
                     raise TestChatInvalidStateError("Test chat closed or expired.")
 
                 msgs = self._project_test_chat_messages(
-                    raw_events, self._test_chat_prompts.get(chat_id)
+                    chat_id, raw_events, self._test_chat_prompts.get(chat_id)
                 )
                 approvals = [
                     TestChatApprovalPublic(**a) for a in (raw_approvals or [])
@@ -2524,6 +2609,148 @@ class MuseAccountService:
             stop_event.set()
             if self._test_chat_streams.get(chat_id) is stop_event:
                 self._test_chat_streams.pop(chat_id, None)
+
+    async def open_test_chat_media_stream(
+        self,
+        chat_id: str,
+        media_id: str,
+        *,
+        download: bool = False,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> tuple[dict[str, str], AsyncIterator[bytes]]:
+        """Stream an allowlisted volatile sandbox media file directly from VM to browser."""
+        stream_ctx = await self.prepare_test_chat_stream(chat_id)
+        ref = (self._test_chat_media.get(chat_id) or {}).get(media_id)
+        if ref is None:
+            raise MediaNotFoundError(f"Media `{media_id}` not found in Test Chat `{chat_id}`")
+        if ref.byte_len is not None and ref.byte_len > self._test_chat_media_max_bytes:
+            raise MediaTooLargeError(
+                f"Media exceeds {self._test_chat_media_max_bytes // (1024 * 1024)} MB limit"
+            )
+
+        active_media_count = sum(len(s) for s in self._test_chat_media_streams.values())
+        if active_media_count >= self._max_test_chat_media_streams:
+            raise RateLimitError("Too many concurrent Test Chat media streams")
+
+        stop_event = threading.Event()
+        stream_set = self._test_chat_media_streams.setdefault(chat_id, set())
+        stream_set.add(stop_event)
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=16)
+        headers_ready = asyncio.Event()
+        meta: dict[str, Any] = {"ct": ref.mime or "", "cl": ref.byte_len, "err": None}
+
+        def _on_headers(ct: str, cl: int | None) -> None:
+            meta["ct"] = ct
+            if cl is not None:
+                meta["cl"] = cl
+            try:
+                loop.call_soon_threadsafe(headers_ready.set)
+            except RuntimeError:
+                pass
+
+        def _on_chunk(data: bytes) -> None:
+            if stop_event.is_set() or not data:
+                return
+            try:
+                fut = asyncio.run_coroutine_threadsafe(q.put(data), loop)
+            except RuntimeError:
+                return
+            while not stop_event.is_set():
+                try:
+                    fut.result(timeout=0.3)
+                    return
+                except concurrent.futures.TimeoutError:
+                    continue
+                except Exception:
+                    return
+            fut.cancel()
+
+        def _worker() -> None:
+            try:
+                self.client.stream_test_media_sync(
+                    stream_ctx["cookies"],
+                    stream_ctx["vm_id"],
+                    stream_ctx["access_token"],
+                    stream_ctx["hatch_token"],
+                    ref.path,
+                    stop_event,
+                    _on_headers,
+                    _on_chunk,
+                    max_bytes=self._test_chat_media_max_bytes,
+                    fallback_mime=ref.mime,
+                )
+            except GatewayUpgradeAuthError as exc:
+                self.db.update_account(stream_ctx["account_id"], {"cached_tokens_enc": None})
+                meta["err"] = exc
+            except CookieExpiredError as exc:
+                self._nudge_account_on_confirmed_cookie_expiry(stream_ctx["account_id"])
+                meta["err"] = exc
+            except Exception as exc:
+                meta["err"] = exc
+            finally:
+                try:
+                    loop.call_soon_threadsafe(headers_ready.set)
+                    loop.call_soon_threadsafe(q.put_nowait, None)
+                except Exception:
+                    pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"tc-media-{media_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+
+        def _cleanup_registration() -> None:
+            stop_event.set()
+            s = self._test_chat_media_streams.get(chat_id)
+            if s is not None:
+                s.discard(stop_event)
+                if not s:
+                    self._test_chat_media_streams.pop(chat_id, None)
+
+        try:
+            await asyncio.wait_for(headers_ready.wait(), timeout=20.0)
+            if meta["err"] is not None:
+                raise meta["err"]
+        except BaseException:
+            _cleanup_registration()
+            raise
+
+        safe_ct, inline_allowed = safe_media_content_type(
+            str(meta.get("ct") or ""), ref.label or ref.path
+        )
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ref.label or "media").strip("._") or "media"
+        disp = "attachment" if (download or not inline_allowed) else "inline"
+        resp_headers: dict[str, str] = {
+            "Content-Type": safe_ct,
+            "Content-Disposition": f'{disp}; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Accel-Buffering": "no",
+        }
+        if isinstance(meta.get("cl"), int) and meta["cl"] >= 0:
+            resp_headers["Content-Length"] = str(meta["cl"])
+
+        async def _body_gen() -> AsyncIterator[bytes]:
+            try:
+                while not stop_event.is_set():
+                    if is_disconnected is not None and await is_disconnected():
+                        break
+                    latest = self.db.get_test_chat_session(chat_id)
+                    if not latest or latest["state"] != TestChatState.ACTIVE.value:
+                        break
+                    chunk = await q.get()
+                    if chunk is None:
+                        break
+                    yield chunk
+            finally:
+                _cleanup_registration()
+
+        return resp_headers, _body_gen()
 
     async def _attempt_remote_delete_locked(
         self,

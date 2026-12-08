@@ -40,6 +40,8 @@ from .models import (
 from .muse_client import (
     ApprovalNotFoundError,
     CookieExpiredError,
+    MediaNotFoundError,
+    MediaTooLargeError,
     MuseClient,
     RateLimitError,
     SessionStartUnknownError,
@@ -368,6 +370,40 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.get("/api/test-chat/{chat_id}/media/{media_id}")
+    async def stream_test_chat_media(
+        chat_id: str,
+        media_id: str,
+        request: Request,
+        download: bool = Query(default=False),
+    ) -> StreamingResponse:
+        try:
+            headers, body_gen = await service.open_test_chat_media_stream(
+                chat_id,
+                media_id,
+                download=download,
+                is_disconnected=request.is_disconnected,
+            )
+        except (AccountNotFoundError, TestChatNotFoundError, MediaNotFoundError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Test chat or media not found"
+            ) from exc
+        except MediaTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except TestChatInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429, detail="Muse rate limited; try again shortly"
+            ) from exc
+        except (VmSleepingError, TransientGatewayError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+        media_type = headers.pop("Content-Type", "application/octet-stream")
+        return StreamingResponse(body_gen, media_type=media_type, headers=headers)
 
     @app.delete("/api/test-chat/{chat_id}", response_model=TestChatCloseResponse)
     async def close_test_chat(

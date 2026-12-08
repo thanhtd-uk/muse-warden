@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import mimetypes
 import os
 import threading
 import time
@@ -15,7 +16,7 @@ from curl_cffi import requests as rq
 from curl_cffi.requests import WebSocket
 from curl_cffi.requests.websockets import WebSocketTimeout
 from muse_cli import cli as muse_cli_ops
-from muse_cli.gateway import GATEWAY_HOST, Gateway, GatewayError, _hatch_headers
+from muse_cli.gateway import GATEWAY_HOST, Gateway, GatewayError, _hatch_headers, media_path
 from noise.connection import Keypair, NoiseConnection
 
 from .crypto import sanitize_error
@@ -67,6 +68,14 @@ class SessionNotFoundError(MuseClientError):
 
 class ApprovalNotFoundError(MuseClientError):
     """Target Sentinel approval does not exist or is not pending for this session."""
+
+
+class MediaNotFoundError(MuseClientError):
+    """Target sandbox media file does not exist or is no longer registered."""
+
+
+class MediaTooLargeError(MuseClientError):
+    """Target sandbox media file exceeds Test Chat streaming size limit."""
 
 
 class SessionStartUnknownError(MuseClientError):
@@ -137,6 +146,120 @@ def normalize_reaction_emojis(raw: Any) -> list[str]:
             if len(out) >= 12:
                 break
     return out
+
+
+_SAFE_INLINE_MEDIA_MIMES = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/avif",
+        "video/mp4",
+        "video/webm",
+        "video/quicktime",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/ogg",
+        "audio/mp4",
+        "audio/aac",
+        "audio/flac",
+        "audio/webm",
+    }
+)
+_EXT_TO_MEDIA_KIND: dict[str, str] = {
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".webp": "image",
+    ".gif": "image",
+    ".avif": "image",
+    ".bmp": "image",
+    ".mp4": "video",
+    ".webm": "video",
+    ".mov": "video",
+    ".m4v": "video",
+    ".ogv": "video",
+    ".mp3": "audio",
+    ".wav": "audio",
+    ".ogg": "audio",
+    ".m4a": "audio",
+    ".aac": "audio",
+    ".flac": "audio",
+    ".opus": "audio",
+}
+
+
+def classify_media_kind(
+    kind_hint: str | None, mime: str | None, path_or_url: str | None
+) -> str:
+    norm_mime = str(mime or "").split(";", 1)[0].strip().lower()
+    if norm_mime == "image/svg+xml":
+        return "file"
+    if norm_mime.startswith("image/"):
+        return "image"
+    if norm_mime.startswith("video/"):
+        return "video"
+    if norm_mime.startswith("audio/"):
+        return "audio"
+
+    raw_path = str(path_or_url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    _, ext = os.path.splitext(raw_path)
+    if ext in _EXT_TO_MEDIA_KIND:
+        return _EXT_TO_MEDIA_KIND[ext]
+
+    hint = str(kind_hint or "").strip().lower()
+    if hint in ("image", "video", "audio"):
+        return hint
+    return "file"
+
+
+def safe_media_content_type(
+    raw_mime: str | None, fallback_path: str | None
+) -> tuple[str, bool]:
+    """Return (safe_content_type, inline_allowed); forces SVG/HTML/unknown to octet-stream download."""
+    norm = str(raw_mime or "").split(";", 1)[0].strip().lower()
+    if not norm or norm == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(str(fallback_path or "").split("?", 1)[0])
+        if guessed:
+            norm = guessed.lower()
+    if norm in _SAFE_INLINE_MEDIA_MIMES:
+        return norm, True
+    return "application/octet-stream", False
+
+
+def sanitize_external_url(url: Any) -> str | None:
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return cleaned
+
+
+def detect_public_media_kind(url: str | None) -> str | None:
+    safe = sanitize_external_url(url)
+    if not safe:
+        return None
+    parsed = urllib.parse.urlsplit(safe)
+    host = (parsed.hostname or "").lower()
+    if not (
+        host == "muse.ai"
+        or host.endswith(".muse.ai")
+        or host.endswith(".metaaivm.com")
+    ):
+        return None
+    _, ext = os.path.splitext((parsed.path or "").lower())
+    kind = _EXT_TO_MEDIA_KIND.get(ext)
+    return kind if kind in ("image", "video", "audio") else None
 
 
 class _ProxiedGateway(Gateway):
@@ -1358,5 +1481,130 @@ class MuseClient:
 
             if buf.strip() and not stop_event.is_set():
                 _emit_line(buf)
+        finally:
+            gw.close()
+
+    def stream_test_media_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        sandbox_ref: str,
+        stop_event: threading.Event,
+        on_headers: Callable[[str, int | None], None],
+        on_chunk: Callable[[bytes], None],
+        *,
+        max_bytes: int = 50 * 1024 * 1024,
+        fallback_mime: str | None = None,
+        timeout_sec: float = 120.0,
+    ) -> None:
+        """Stream bytes from VM sandbox `/media/raw/...` over a dedicated Noise tunnel."""
+        raw_path = media_path(sandbox_ref)
+        gw = self._connect_gateway(
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            timeout=self.gateway_timeout_sec,
+        )
+        end_deadline = time.monotonic() + max(10.0, float(timeout_sec))
+        try:
+            route = {"method": "media.raw", "http": "GET", "path": raw_path}
+            stream_id = gw._open("media.raw", route=route)
+            status: int | None = None
+            err_chunks: list[bytes] = []
+            headers_sent = False
+            total_bytes = 0
+
+            while not stop_event.is_set():
+                rem = end_deadline - time.monotonic()
+                if rem <= 0:
+                    raise GatewayTimeoutError("Media stream timed out")
+                try:
+                    sf = gw._read_frame(deadline=time.monotonic() + min(1.0, rem))
+                except TimeoutError:
+                    continue
+                except GatewayError as exc:
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+                except Exception as exc:
+                    if stop_event.is_set():
+                        break
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+                if sf.stream_id != stream_id:
+                    continue
+                kind = sf.WhichOneof("kind")
+                if kind == "response":
+                    status = int(sf.response.status)
+                    data = bytes(sf.response.body)
+                    done = bool(sf.response.end_body)
+                    if 200 <= status < 300:
+                        raw_hdrs = {
+                            h.key.lower(): h.value
+                            for h in (getattr(sf.response, "headers", ()) or ())
+                        }
+                        cl_val: int | None = None
+                        if raw_hdrs.get("content-length"):
+                            try:
+                                cl_val = int(raw_hdrs["content-length"])
+                            except ValueError:
+                                cl_val = None
+                        if cl_val is not None and cl_val > max_bytes:
+                            raise MediaTooLargeError(
+                                f"Media file exceeds {max_bytes // (1024 * 1024)} MB limit"
+                            )
+                        guessed_mime, _ = mimetypes.guess_type(raw_path.split("?", 1)[0])
+                        ct = (
+                            raw_hdrs.get("content-type")
+                            or fallback_mime
+                            or guessed_mime
+                            or "application/octet-stream"
+                        )
+                        if not headers_sent:
+                            headers_sent = True
+                            on_headers(ct, cl_val)
+                        if data:
+                            total_bytes += len(data)
+                            if total_bytes > max_bytes:
+                                raise MediaTooLargeError(
+                                    f"Media stream exceeds {max_bytes // (1024 * 1024)} MB limit"
+                                )
+                            on_chunk(data)
+                    else:
+                        if data:
+                            err_chunks.append(data)
+                elif kind == "body_chunk" and status is not None:
+                    data = bytes(sf.body_chunk.data)
+                    done = bool(sf.body_chunk.end_body)
+                    if 200 <= status < 300:
+                        if data:
+                            total_bytes += len(data)
+                            if total_bytes > max_bytes:
+                                raise MediaTooLargeError(
+                                    f"Media stream exceeds {max_bytes // (1024 * 1024)} MB limit"
+                                )
+                            on_chunk(data)
+                    elif data:
+                        err_chunks.append(data)
+                elif kind == "reset":
+                    raise TransientGatewayError("Media stream reset by VM")
+                else:
+                    continue
+
+                if status is not None and not (200 <= status < 300):
+                    if done or err_chunks:
+                        err_text = b"".join(err_chunks)[:300].decode("utf-8", "replace")
+                        if status == 404:
+                            raise MediaNotFoundError("Media file not found on VM")
+                        if status == 429:
+                            raise RateLimitError("Media fetch rate limited")
+                        raise TransientGatewayError(
+                            f"media.raw HTTP {status}: {sanitize_error(err_text)}"
+                        )
+                    continue
+
+                if done:
+                    break
         finally:
             gw.close()
