@@ -493,6 +493,130 @@ button.ghost-btn:hover {
   color: #79c0ff;
 }
 
+.chat-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.chat-reaction-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #0d1117cc;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 13px;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent);
+  border-radius: 1px;
+  animation: pulseDot 0.9s ease-in-out infinite;
+}
+
+.pulse-dot-idle {
+  background: var(--green);
+  animation: none;
+  opacity: 0.85;
+}
+
+.chat-timeline {
+  border-top: 1px solid var(--border);
+  background: #131922;
+}
+
+.chat-timeline-toggle {
+  width: 100%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 6px 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.chat-timeline-toggle:hover {
+  background: #19212c;
+  border-color: transparent;
+}
+
+.chat-timeline-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.chat-timeline-headline {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #c9d1d9;
+}
+
+.chat-timeline-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chat-timeline-live {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: #23863633;
+  color: #56d364;
+  border: 1px solid #2ea04366;
+}
+
+.chat-timeline-list {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 4px 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-top: 1px solid #222933;
+}
+
+.chat-timeline-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.chat-timeline-item.step-tool .chat-timeline-label { color: #79c0ff; }
+.chat-timeline-item.step-warn .chat-timeline-label { color: #e3b341; }
+.chat-timeline-item.step-ok .chat-timeline-label { color: #7ee787; }
+.chat-timeline-item.step-stream .chat-timeline-label { color: #a5d6ff; }
+
+.chat-timeline-ts {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  opacity: 0.75;
+}
+
+.chat-timeline-label {
+  word-break: break-word;
+}
+
 .chat-status-line {
   display: flex;
   align-items: center;

@@ -211,6 +211,7 @@ class TestChatMessagePublic(BaseModel):
     at_ms: int | None = None
     final: bool = True
     media_badges: list[str] = Field(default_factory=list)
+    reactions: list[str] = Field(default_factory=list)
 
 
 class TestChatApprovalPublic(BaseModel):

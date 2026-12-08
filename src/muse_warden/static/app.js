@@ -81,6 +81,13 @@ document.addEventListener("alpine:init", () => {
       nowTick: Date.now(),
       pendingApprovals: [],
       decidingApprovalId: null,
+      streamEs: null,
+      streamConnected: false,
+      streamingMsg: null,
+      liveActivity: "",
+      traceStartedAt: 0,
+      traceSteps: [],
+      showTimeline: false,
     },
 
     async init() {
@@ -419,14 +426,74 @@ document.addEventListener("alpine:init", () => {
       return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     },
 
+    get chatTimelineHeadline() {
+      if (this.chatState.pendingApprovals.length > 0) {
+        return "Waiting for your approval…";
+      }
+      if (this.chatState.streamingMsg) {
+        return "Streaming reply…";
+      }
+      if (this.chatState.liveActivity && (this.chatState.waitingReply || this.chatState.streamConnected)) {
+        return this.chatState.liveActivity;
+      }
+      if (this.chatState.waitingReply) {
+        return this.chatInFollowUpWindow
+          ? "Listening for follow-up…"
+          : `Waiting for reply… (${this.chatWaitElapsedSec}s)`;
+      }
+      if (this.chatState.traceSteps.length > 0) {
+        return this.chatState.traceSteps[this.chatState.traceSteps.length - 1].label;
+      }
+      return "";
+    },
+
     get chatDisplayMessages() {
       const server = this.chatState.serverMessages || [];
       const out = server.map((m, idx) => ({
         ...m,
+        reactions: m.reactions || [],
         _key: `srv-${m.seq ?? idx}-${m.role}`,
         _localStatus: null,
         _error: "",
+        _streaming: false,
       }));
+
+      const sm = this.chatState.streamingMsg;
+      if (sm) {
+        const draftIdx = out.findIndex(
+          (m) =>
+            m.role === "assistant" &&
+            m.final === false &&
+            ((sm.id && m.id === sm.id) || (sm.seq != null && m.seq === sm.seq))
+        );
+        const finalIdx = out.findIndex(
+          (m) =>
+            m.role === "assistant" &&
+            m.final !== false &&
+            ((sm.id && m.id === sm.id) || (sm.seq != null && m.seq === sm.seq))
+        );
+        if (draftIdx >= 0) {
+          if ((sm.text || "").length >= (out[draftIdx].text || "").length) {
+            out[draftIdx].text = sm.text || "";
+          }
+          out[draftIdx]._streaming = true;
+        } else if (finalIdx < 0) {
+          out.push({
+            seq: sm.seq || null,
+            id: sm.id || null,
+            role: "assistant",
+            text: sm.text || "",
+            at_ms: sm.at_ms || Date.now(),
+            final: false,
+            media_badges: [],
+            reactions: [],
+            _key: `stream-${sm.id || sm.seq || "live"}`,
+            _localStatus: null,
+            _error: "",
+            _streaming: true,
+          });
+        }
+      }
 
       for (const lm of this.chatState.localMessages) {
         if (lm.matchedSeq != null) continue;
@@ -437,9 +504,11 @@ document.addEventListener("alpine:init", () => {
           text: lm.text,
           final: true,
           media_badges: [],
+          reactions: [],
           _key: `loc-${lm.localId}`,
           _localStatus: lm.status,
           _error: lm.error || "",
+          _streaming: false,
         });
       }
       return out;
@@ -482,6 +551,13 @@ document.addEventListener("alpine:init", () => {
         nowTick: Date.now(),
         pendingApprovals: [],
         decidingApprovalId: null,
+        streamEs: null,
+        streamConnected: false,
+        streamingMsg: null,
+        liveActivity: "",
+        traceStartedAt: 0,
+        traceSteps: [],
+        showTimeline: false,
       };
     },
 
@@ -506,6 +582,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     stopChatTimers() {
+      this.closeTestChatStream();
       if (this.chatState.pollTimer) {
         clearTimeout(this.chatState.pollTimer);
         this.chatState.pollTimer = null;
@@ -514,6 +591,252 @@ document.addEventListener("alpine:init", () => {
         clearInterval(this.chatState.tickTimer);
         this.chatState.tickTimer = null;
       }
+    },
+
+    pushChatTrace(label, kind = "info") {
+      const clean = String(label || "").trim();
+      if (!clean) return;
+      const now = Date.now();
+      if (!this.chatState.traceStartedAt) {
+        this.chatState.traceStartedAt = now;
+      }
+      const steps = this.chatState.traceSteps || [];
+      const last = steps.length > 0 ? steps[steps.length - 1] : null;
+      if (last && last.label === clean && now - last._at < 1500) {
+        return;
+      }
+      const offsetSec = ((now - this.chatState.traceStartedAt) / 1000).toFixed(1);
+      steps.push({
+        id: `${now}-${steps.length + 1}`,
+        offsetSec,
+        label: clean,
+        kind,
+        _at: now,
+      });
+      if (steps.length > 50) {
+        steps.splice(0, steps.length - 50);
+      }
+      this.chatState.traceSteps = steps;
+      if (this.chatState.showTimeline) {
+        this.$nextTick(() => {
+          const el = this.$refs.chatTimelineList;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      }
+    },
+
+    closeTestChatStream() {
+      if (this.chatState.streamEs) {
+        try {
+          this.chatState.streamEs.close();
+        } catch (_) {}
+        this.chatState.streamEs = null;
+      }
+      this.chatState.streamConnected = false;
+    },
+
+    connectTestChatStream() {
+      if (
+        !this.chatState.open ||
+        this.chatState.closing ||
+        !this.chatState.chatId ||
+        !this.chatState.museSessionId ||
+        this.chatState.streamEs
+      ) {
+        return;
+      }
+      const myGen = this.chatState.gen;
+      let maxSeq = 0;
+      for (const m of this.chatState.serverMessages || []) {
+        if (m.seq && m.seq > maxSeq) maxSeq = m.seq;
+      }
+      const url = `/api/test-chat/${encodeURIComponent(this.chatState.chatId)}/stream?after_seq=${maxSeq}`;
+      const es = new EventSource(url);
+      this.chatState.streamEs = es;
+
+      const isActive = () =>
+        myGen === this.chatState.gen &&
+        this.chatState.open &&
+        !this.chatState.closing &&
+        this.chatState.streamEs === es;
+
+      es.addEventListener("stream_ready", () => {
+        if (!isActive()) return;
+        this.chatState.streamConnected = true;
+        this.pushChatTrace("Live stream connected", "ok");
+      });
+
+      es.addEventListener("activity", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        const label = data.text || data.code || "";
+        if (!label) return;
+        const textLine = `Muse: ${data.emoji ? data.emoji + " " : ""}${label}${data.detail ? " — " + data.detail : ""}`;
+        this.chatState.liveActivity = textLine;
+        this.pushChatTrace(textLine, "info");
+      });
+
+      es.addEventListener("tool", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        const target = data.summary || data.name || "tool";
+        if (data.phase === "start") {
+          this.chatState.liveActivity = `Tool: ${target}`;
+          this.pushChatTrace(`Tool started: ${target}`, "tool");
+        } else {
+          this.pushChatTrace(`Tool done: ${target}`, "ok");
+        }
+      });
+
+      es.addEventListener("text_start", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        this.chatState.streamingMsg = {
+          id: data.message_id || "",
+          seq: data.seq || null,
+          text: "",
+          at_ms: data.ts_ms || Date.now(),
+          done: false,
+        };
+        this.chatState.liveActivity = "Streaming reply…";
+        this.chatState.waitingReply = true;
+        this.chatState.inFollowUp = false;
+        this.chatState.lastHistoryChangeAt = Date.now();
+        this.ensureChatTickTimer();
+        this.pushChatTrace("Streaming reply…", "stream");
+        this.scrollChatToBottom();
+      });
+
+      es.addEventListener("text_delta", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        if (!data.text) return;
+        if (!this.chatState.streamingMsg) {
+          this.chatState.streamingMsg = {
+            id: data.message_id || "",
+            seq: data.seq || null,
+            text: "",
+            at_ms: data.ts_ms || Date.now(),
+            done: false,
+          };
+          this.pushChatTrace("Streaming reply…", "stream");
+        }
+        if (data.message_id && !this.chatState.streamingMsg.id) {
+          this.chatState.streamingMsg.id = data.message_id;
+        }
+        if (data.seq && !this.chatState.streamingMsg.seq) {
+          this.chatState.streamingMsg.seq = data.seq;
+        }
+        this.chatState.streamingMsg = {
+          ...this.chatState.streamingMsg,
+          text: (this.chatState.streamingMsg.text || "") + data.text,
+        };
+        this.chatState.liveActivity = "Streaming reply…";
+        this.chatState.waitingReply = true;
+        this.chatState.inFollowUp = false;
+        this.chatState.lastHistoryChangeAt = Date.now();
+        this.scrollChatToBottom();
+      });
+
+      es.addEventListener("text_done", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        if (this.chatState.streamingMsg) {
+          this.chatState.streamingMsg = {
+            ...this.chatState.streamingMsg,
+            text: data.text || this.chatState.streamingMsg.text || "",
+            done: true,
+          };
+        }
+        this.chatState.liveActivity = "";
+        this.chatState.lastHistoryChangeAt = Date.now();
+        this.pushChatTrace("Reply finished", "ok");
+        this.scheduleChatPoll(300);
+      });
+
+      es.addEventListener("reactions", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        const mid = data.message_id;
+        if (!mid) return;
+        const emojis = data.reactions || [];
+        let updated = false;
+        this.chatState.serverMessages = (this.chatState.serverMessages || []).map((m) => {
+          if (m.id === mid) {
+            updated = true;
+            return { ...m, reactions: emojis };
+          }
+          return m;
+        });
+        if (emojis.length > 0) {
+          this.pushChatTrace(`Muse reacted: ${emojis.join(" ")}`, "ok");
+        }
+        if (!updated) {
+          this.scheduleChatPoll(350);
+        }
+      });
+
+      es.addEventListener("approvals", (e) => {
+        if (!isActive()) return;
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) { return; }
+        const approvals = data.pending_approvals || [];
+        const prevIds = new Set((this.chatState.pendingApprovals || []).map((a) => a.approval_id));
+        this.chatState.pendingApprovals = approvals;
+        for (const ap of approvals) {
+          if (!prevIds.has(ap.approval_id)) {
+            this.pushChatTrace(`Approval required: ${ap.action_label}`, "warn");
+          }
+        }
+        this.scrollChatToBottom();
+      });
+
+      es.addEventListener("history_hint", () => {
+        if (!isActive()) return;
+        this.scheduleChatPoll(450);
+      });
+
+      const handleDisconnect = (reason) => {
+        if (this.chatState.streamEs === es) {
+          this.closeTestChatStream();
+        }
+        if (myGen !== this.chatState.gen || !this.chatState.open || this.chatState.closing) return;
+        if (reason === "cookie_expired") {
+          this.chatState.cookieExpired = true;
+          this.chatState.waitingReply = false;
+          this.pushChatTrace("Cookie expired", "warn");
+          return;
+        }
+        if (reason === "session_not_found") {
+          this.chatState.waitingReply = false;
+          this.chatState.errorMsg = "Session was already closed or expired.";
+          this.pushChatTrace("Session missing on VM", "warn");
+          return;
+        }
+        if (this.chatState.waitingReply || this.chatState.pendingApprovals.length > 0) {
+          this.scheduleChatPoll(1200);
+        }
+      };
+
+      es.addEventListener("stream_error", (e) => {
+        let data = {};
+        try { data = JSON.parse(e.data); } catch (_) {}
+        handleDisconnect(data.reason || "stream_error");
+      });
+
+      es.addEventListener("stream_end", () => {
+        handleDisconnect("stream_end");
+      });
+
+      es.onerror = () => {
+        handleDisconnect("error");
+      };
     },
 
     ensureChatTickTimer() {
@@ -575,6 +898,7 @@ document.addEventListener("alpine:init", () => {
           nextItem.status = "sending";
           try {
             if (!this.chatState.chatId) {
+              this.pushChatTrace("Creating temporary side chat…", "info");
               const created = await this.api("/api/test-chat", {
                 method: "POST",
                 body: JSON.stringify({ account_id: this.chatState.accountId }),
@@ -592,6 +916,7 @@ document.addEventListener("alpine:init", () => {
               const instr = this.chatState.instructions.trim();
               if (instr) sendBody.instructions = instr;
             }
+            this.pushChatTrace("Sending message…", "info");
             const res = await this.api(`/api/test-chat/${this.chatState.chatId}/messages`, {
               method: "POST",
               body: JSON.stringify(sendBody),
@@ -601,15 +926,21 @@ document.addEventListener("alpine:init", () => {
             }
             if (res.muse_session_id) this.chatState.museSessionId = res.muse_session_id;
             if (res.instructions_applied) this.chatState.instructionsApplied = true;
-            if (res.woke_vm && res.wake_ms != null) this.chatState.lastWakeMs = res.wake_ms;
+            if (res.woke_vm && res.wake_ms != null) {
+              this.chatState.lastWakeMs = res.wake_ms;
+              this.pushChatTrace(`⚡ Auto-woke VM (${(res.wake_ms / 1000).toFixed(1)}s)`, "ok");
+            }
             this.chatState.hasSent = true;
+            this.connectTestChatStream();
             if (res.status === "delivery_unknown") {
               nextItem.status = "unknown";
               this.chatState.deliveryUnknown = true;
+              this.pushChatTrace("Send outcome unconfirmed; checking history…", "warn");
               await this.pollChatHistory(true);
               break;
             }
             nextItem.status = "sent";
+            this.pushChatTrace("Message sent", "ok");
             this.chatState.waitingReply = true;
             this.chatState.inFollowUp = false;
             this.chatState.waitStartedAt = Date.now();
@@ -712,7 +1043,9 @@ document.addEventListener("alpine:init", () => {
         const nextAppSig = approvals
           .map((a) => `${a.approval_id}:${(a.decision_options || []).join(",")}`)
           .join("|");
-        const sig = msgs.map((m) => `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}`).join("|");
+        const sig = msgs
+          .map((m) => `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}:${(m.reactions || []).join(",")}`)
+          .join("|");
         let changed = false;
         if (sig !== this.chatState.lastSignature) {
           this.chatState.lastSignature = sig;
@@ -721,6 +1054,9 @@ document.addEventListener("alpine:init", () => {
         }
         if (nextAppSig !== prevAppSig) {
           this.chatState.pendingApprovals = approvals;
+          for (const ap of approvals) {
+            this.pushChatTrace(`Approval required: ${ap.action_label}`, "warn");
+          }
           changed = true;
         }
         if (changed) {
@@ -742,29 +1078,51 @@ document.addEventListener("alpine:init", () => {
             hasFinalReplyAfterUser = true;
           }
         }
+        const sm = this.chatState.streamingMsg;
+        if (sm) {
+          const matchedFinal = msgs.some(
+            (m) =>
+              m.role === "assistant" &&
+              m.final !== false &&
+              ((sm.id && m.id === sm.id) ||
+                (sm.seq != null && (m.seq || 0) >= sm.seq) ||
+                (sm.done && hasFinalReplyAfterUser))
+          );
+          if (matchedFinal) {
+            this.chatState.streamingMsg = null;
+            this.chatState.liveActivity = "";
+          }
+        }
         if (approvals.length > 0) {
           this.chatState.inFollowUp = false;
-          nextDelay = 3500;
+          nextDelay = this.chatState.streamConnected ? 5000 : 3500;
         } else if (hadApprovals) {
           this.chatState.waitingReply = true;
           this.chatState.inFollowUp = false;
           this.chatState.waitStartedAt = Date.now();
           this.ensureChatTickTimer();
-          nextDelay = 1200;
+          nextDelay = this.chatState.streamConnected ? 3000 : 1200;
         } else {
           const quietMs = Date.now() - (this.chatState.lastHistoryChangeAt || Date.now());
           const waitMs = Date.now() - (this.chatState.waitStartedAt || Date.now());
-          this.chatState.inFollowUp = Boolean(hasFinalReplyAfterUser && !hasOpenDraft);
+          const stillStreaming = Boolean(this.chatState.streamingMsg && !this.chatState.streamingMsg.done);
+          this.chatState.inFollowUp = Boolean(hasFinalReplyAfterUser && !hasOpenDraft && !stillStreaming);
           if (!manual && this.chatState.waitingReply) {
-            if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 10000) {
+            if (hasFinalReplyAfterUser && !hasOpenDraft && !stillStreaming && quietMs >= 10000) {
               this.chatState.waitingReply = false;
               this.chatState.inFollowUp = false;
-            } else if (waitMs >= 60000 && !hasOpenDraft) {
+              this.chatState.liveActivity = "";
+            } else if (waitMs >= 60000 && !hasOpenDraft && !stillStreaming) {
               this.chatState.waitingReply = false;
               this.chatState.inFollowUp = false;
+              this.chatState.liveActivity = "";
             }
           }
-          nextDelay = this.chatState.inFollowUp ? 2000 : 1200;
+          if (this.chatState.streamConnected) {
+            nextDelay = 4500;
+          } else {
+            nextDelay = this.chatState.inFollowUp ? 2000 : 1200;
+          }
         }
       } catch (err) {
         if (myGen !== this.chatState.gen || !this.chatState.open) return;
@@ -821,6 +1179,10 @@ document.addEventListener("alpine:init", () => {
         this.chatState.waitStartedAt = Date.now();
         this.chatState.lastHistoryChangeAt = Date.now();
         this.ensureChatTickTimer();
+        this.pushChatTrace(
+          decision === "allow_once" ? "Approval granted (allow once)" : "Approval denied",
+          decision === "allow_once" ? "ok" : "warn"
+        );
         this.toast(decision === "allow_once" ? "Allowed once." : "Denied.");
         this.scheduleChatPoll(500);
       } catch (err) {
@@ -894,6 +1256,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     cleanupTestChatOnUnload() {
+      this.closeTestChatStream();
       if (!this.chatState.open || !this.chatState.chatId || this.chatState.deleted) return;
       try {
         fetch(`/api/test-chat/${encodeURIComponent(this.chatState.chatId)}`, {

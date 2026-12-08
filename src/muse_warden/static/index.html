@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -350,14 +350,22 @@
 
         <template x-for="msg in chatDisplayMessages" :key="msg._key">
           <div class="chat-msg" :class="[msg.role === 'user' ? 'chat-user' : 'chat-assistant', msg.final === false ? 'chat-draft' : '']">
-            <div class="chat-text" x-show="msg.text" x-text="msg.text"></div>
+            <div class="chat-text" x-show="msg.text || msg._streaming">
+              <span x-text="msg.text"></span><span class="stream-cursor" x-show="msg._streaming" aria-hidden="true"></span>
+            </div>
             <template x-for="(badge, bIdx) in (msg.media_badges || [])" :key="bIdx">
               <div class="chat-badge" x-text="badge"></div>
             </template>
+            <div class="chat-reactions" x-show="(msg.reactions || []).length > 0">
+              <template x-for="(emoji, rIdx) in (msg.reactions || [])" :key="rIdx">
+                <span class="chat-reaction-pill" x-text="emoji"></span>
+              </template>
+            </div>
             <div class="chat-meta">
               <span x-text="msg.role === 'user' ? 'You' : 'Muse'"></span>
               <span x-show="msg.at_ms" x-text="fmtMsgTime(msg.at_ms)"></span>
-              <span x-show="msg.final === false">Typing…</span>
+              <span x-show="msg._streaming">Streaming…</span>
+              <span x-show="msg.final === false && !msg._streaming">Typing…</span>
               <span x-show="msg._localStatus === 'queued'">Queued</span>
               <span x-show="msg._localStatus === 'sending'">Sending…</span>
               <span x-show="msg._localStatus === 'unknown'">Unconfirmed</span>
@@ -395,12 +403,32 @@
             </div>
           </div>
         </template>
+      </div>
 
-        <div class="chat-status-line" x-show="chatState.waitingReply || chatState.pendingApprovals.length > 0">
-          <span class="pulse-dot" :class="{ 'pulse-dot-warn': chatState.pendingApprovals.length > 0 }"></span>
-          <span x-show="chatState.pendingApprovals.length > 0">Waiting for your approval…</span>
-          <span x-show="chatState.pendingApprovals.length === 0 && !chatInFollowUpWindow" x-text="'Waiting for reply… (' + chatWaitElapsedSec + 's)'"></span>
-          <span x-show="chatState.pendingApprovals.length === 0 && chatInFollowUpWindow">Listening for follow-up…</span>
+      <div class="chat-timeline" x-show="chatState.traceSteps.length > 0 || chatState.waitingReply || chatState.pendingApprovals.length > 0">
+        <button class="chat-timeline-toggle" type="button" @click="chatState.showTimeline = !chatState.showTimeline">
+          <span class="chat-timeline-left">
+            <span
+              class="pulse-dot"
+              :class="{
+                'pulse-dot-warn': chatState.pendingApprovals.length > 0,
+                'pulse-dot-idle': chatState.pendingApprovals.length === 0 && !chatState.waitingReply && !chatState.streamingMsg
+              }"
+            ></span>
+            <span class="chat-timeline-headline" x-text="chatTimelineHeadline"></span>
+          </span>
+          <span class="chat-timeline-right">
+            <span class="chat-timeline-live" x-show="chatState.streamConnected">LIVE</span>
+            <span class="muted" x-text="(chatState.showTimeline ? '▾ ' : '▸ ') + chatState.traceSteps.length + ' steps'"></span>
+          </span>
+        </button>
+        <div class="chat-timeline-list" x-show="chatState.showTimeline" x-ref="chatTimelineList">
+          <template x-for="step in chatState.traceSteps" :key="step.id">
+            <div class="chat-timeline-item" :class="'step-' + step.kind">
+              <span class="chat-timeline-ts mono" x-text="'+' + step.offsetSec + 's'"></span>
+              <span class="chat-timeline-label" x-text="step.label"></span>
+            </div>
+          </template>
         </div>
       </div>
 

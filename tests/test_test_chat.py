@@ -1,7 +1,9 @@
 import asyncio
 import json
 import sqlite3
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,6 +28,7 @@ from muse_warden.muse_client import (
     SessionNotFoundError,
     SessionStartUnknownError,
     TransientGatewayError,
+    normalize_reaction_emojis,
 )
 from muse_warden.service import MuseAccountService
 from muse_warden.service import TestChatCleanupPendingError as _TestChatCleanupPendingError
@@ -47,12 +50,14 @@ class StubChatClient:
         self.hatch_calls = 0
         self.events_by_session: dict[str, list[dict]] = {}
         self.approvals_by_session: dict[str, list[dict]] = {}
+        self.stream_events: list[tuple[str, dict]] = []
         self.next_seq = 1
         self.start_behavior = None
         self.send_behavior = None
         self.history_behavior = None
         self.delete_behavior = None
         self.decide_behavior = None
+        self.stream_behavior = None
 
     def fetch_access_token(self, cookies, timeout=None):
         if "expired" in cookies:
@@ -169,6 +174,38 @@ class StubChatClient:
         self.events_by_session.pop(session_id, None)
         self.approvals_by_session.pop(session_id, None)
         return True
+
+    def stream_test_events_sync(
+        self,
+        cookies,
+        vm_id,
+        access_token,
+        hatch_token,
+        session_id,
+        stop_event,
+        on_event,
+        *,
+        after_chat_event_seq=0,
+        max_duration_sec=240.0,
+        connect_timeout=None,
+    ):
+        if self.stream_behavior:
+            return self.stream_behavior(
+                cookies,
+                vm_id,
+                access_token,
+                hatch_token,
+                session_id,
+                stop_event,
+                on_event,
+                after_chat_event_seq=after_chat_event_seq,
+                max_duration_sec=max_duration_sec,
+            )
+        on_event("stream_ready", {"muse_session_id": session_id, "ts_ms": 1000})
+        for name, payload in list(self.stream_events):
+            if stop_event.is_set():
+                break
+            on_event(name, dict(payload))
 
 
 def _build_service(tmp_path, client=None, idle_ttl=900):
@@ -421,6 +458,175 @@ def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
     assert not any(c[0] == "chat.cancel" for c in calls)
 
 
+def test_normalize_reactions_subscribe_scoping_and_stream_reader(monkeypatch):
+    # 1. Reaction normalization (Unicode, Hatch tokens, dicts, dedupe, ignore unknown hatch:)
+    assert normalize_reaction_emojis("hatch:facebook_thumbs_up_v1") == ["👍"]
+    assert normalize_reaction_emojis(["hatch:heart_v1", "🎉", "🎉", "hatch:unknown_xyz", {"emoji": "🔥"}]) == [
+        "🫶",
+        "🎉",
+        "🔥",
+    ]
+    assert normalize_reaction_emojis(None) == []
+
+    # 2. _normalize_subscribe_event strict side-chat scoping + event mapping
+    # Main chat events (is_thread=False) and other-session events must be dropped
+    assert (
+        MuseClient._normalize_subscribe_event(
+            {
+                "event": "delta.text_append",
+                "payload": {"is_thread": False, "text": "leak"},
+            },
+            "s-123",
+        )
+        is None
+    )
+    assert (
+        MuseClient._normalize_subscribe_event(
+            {
+                "event": "agent.status",
+                "payload": {"session_id": "s-other", "activity_text": "Working"},
+            },
+            "s-123",
+        )
+        is None
+    )
+    assert (
+        MuseClient._normalize_subscribe_event(
+            {
+                "event": "reactions.updated",
+                "payload": {"message_id": "m-1", "reactions": ["🎉"]},
+            },
+            "s-123",
+        )
+        is None  # missing session_id must not pass
+    )
+
+    act = MuseClient._normalize_subscribe_event(
+        {
+            "event": "agent.status",
+            "ts_ms": 1234,
+            "payload": {
+                "session_id": "s-123",
+                "is_thread": True,
+                "activity_code": "thinking",
+                "activity_text": "Thinking",
+            },
+        },
+        "s-123",
+    )
+    assert act == ("activity", {"code": "thinking", "text": "Thinking", "emoji": None, "detail": "", "ts_ms": 1234})
+
+    td = MuseClient._normalize_subscribe_event(
+        {
+            "event": "delta.text_append",
+            "payload": {"session_id": "s-123", "message_id": "m-1", "message_seq": 7, "text": "Xin "},
+        },
+        "s-123",
+    )
+    assert td == ("text_delta", {"message_id": "m-1", "seq": 7, "text": "Xin ", "ts_ms": td[1]["ts_ms"]})
+
+    react = MuseClient._normalize_subscribe_event(
+        {
+            "event": "reactions.updated",
+            "payload": {
+                "session_id": "s-123",
+                "is_thread": True,
+                "message_id": "m-u1",
+                "reactions": ["hatch:facebook_thumbs_up_v1", "🎉"],
+            },
+        },
+        "s-123",
+    )
+    assert react[0] == "reactions"
+    assert react[1]["reactions"] == ["👍", "🎉"]
+
+    # approvals.snapshot filtered strictly to s-123
+    snap = MuseClient._normalize_subscribe_event(
+        {
+            "event": "approvals.snapshot",
+            "payload": {
+                "pending_approvals": [
+                    {"approval_id": "ap-1", "status": "pending", "scope": {"thread_id": "s-123"}, "display": {"action_label": "Upload"}},
+                    {"approval_id": "ap-main", "status": "pending", "scope": {}},
+                ]
+            },
+        },
+        "s-123",
+    )
+    assert snap[0] == "approvals"
+    assert [a["approval_id"] for a in snap[1]["pending_approvals"]] == ["ap-1"]
+
+    # 3. stream_test_events_sync parses NDJSON across TimeoutError and exits cleanly on stop_event
+    ndjson_line1 = json.dumps(
+        {"event": "agent.status", "payload": {"session_id": "s-123", "is_thread": True, "activity_text": "Thinking"}}
+    ).encode() + b"\n"
+    ndjson_line2 = (
+        json.dumps(
+            {"event": "delta.text_append", "payload": {"session_id": "s-123", "message_id": "m-2", "text": "Hi!"}}
+        ).encode()
+        + b"\n"
+    )
+
+    class FakeStreamGw:
+        def __init__(self, *_a, **_kw):
+            self.closed = False
+            self.step = 0
+            self.opened = []
+
+        def _open(self, method, body=None, **_kw):
+            self.opened.append((method, body))
+            return 11
+
+        def _read_frame(self, deadline=None):
+            self.step += 1
+            if self.step == 1:
+                return SimpleNamespace(
+                    stream_id=11,
+                    WhichOneof=lambda _k: "response",
+                    response=SimpleNamespace(status=200, body=ndjson_line1, end_body=False),
+                )
+            if self.step == 2:
+                raise TimeoutError("1s poll timeout")
+            if self.step == 3:
+                return SimpleNamespace(
+                    stream_id=11,
+                    WhichOneof=lambda _k: "body_chunk",
+                    body_chunk=SimpleNamespace(data=ndjson_line2, end_body=True),
+                )
+            raise TimeoutError("idle")
+
+        def close(self):
+            self.closed = True
+
+    fake_gw_holder = []
+
+    def fake_gw_factory(*_a, **_kw):
+        gw = FakeStreamGw()
+        fake_gw_holder.append(gw)
+        return gw
+
+    monkeypatch.setattr(muse_client, "Gateway", fake_gw_factory)
+    client = MuseClient()
+    collected = []
+    stop_ev = threading.Event()
+    client.stream_test_events_sync(
+        "hatch_sess=x",
+        "vm-1",
+        "at",
+        "ht",
+        "s-123",
+        stop_ev,
+        lambda name, data: collected.append((name, data)),
+        after_chat_event_seq=5,
+        max_duration_sec=10.0,
+    )
+    assert fake_gw_holder[0].closed is True
+    assert fake_gw_holder[0].opened[0][0] == "chat.subscribe"
+    assert fake_gw_holder[0].opened[0][1]["after_chat_event_seq"] == 5
+    assert [c[0] for c in collected] == ["stream_ready", "activity", "text_delta"]
+    assert collected[2][1]["text"] == "Hi!"
+
+
 # -- Service State Machine, Burst, Auto-Wake, Prompt, Sweeper -----------------
 
 
@@ -459,11 +665,12 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
         assert len(stub.start_calls) == 1
         assert stub.send_calls[1][2] == "first msg"
 
-        # Inject a 3rd message containing literal "[Session Instructions]" and a delta.presentation image event
+        # Inject a 3rd message containing literal "[Session Instructions]" with reaction and a delta.presentation image event
         stub.events_by_session["sess-1"].append(
             {
                 "seq": 99,
                 "event_name": "message.user",
+                "reaction_emoji": "hatch:facebook_thumbs_up_v1",
                 "payload": {
                     "role": "user",
                     "message_id": "u-99",
@@ -498,6 +705,7 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
         assert user_msgs[0].text == "first msg"
         assert user_msgs[1].text == "first msg"
         assert "[Session Instructions]" in user_msgs[2].text  # preserved verbatim!
+        assert user_msgs[2].reactions == ["👍"]
         pres_msgs = [m for m in hist.messages if m.media_badges]
         assert len(pres_msgs) == 1
         assert "preview unavailable in Test Chat (chart.png)" in pres_msgs[0].media_badges[0]
@@ -764,12 +972,14 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=4" in ui.text
-        assert "/static/app.js?v=4" in ui.text
+        assert "/static/styles.css?v=5" in ui.text
+        assert "/static/app.js?v=5" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
         assert "Approval required" in ui.text
         assert "Allow once" in ui.text
+        assert "chat-timeline" in ui.text
+        assert "chat-reactions" in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
         assert "cdn.jsdelivr.net" not in ui.text
 
@@ -870,6 +1080,31 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert app.state.db.get_test_chat_session(chat_id) is not None
         assert "SECRET_APPROVAL_REASON" not in json.dumps(app.state.db.get_test_chat_session(chat_id))
         assert client.get(f"/api/test-chat/{chat_id}/history").json()["pending_approvals"] == []
+
+        # Live SSE stream endpoint delivers normalized activity, tool, text_delta, reactions and sets no-store
+        stub.stream_events = [
+            ("activity", {"code": "thinking", "text": "Thinking", "emoji": None, "detail": "", "ts_ms": 1001}),
+            ("tool", {"phase": "start", "tool_id": "t1", "name": "search", "summary": "Searching", "status": "running", "ts_ms": 1002}),
+            ("text_delta", {"message_id": "m-live", "seq": 10, "text": "Hello ", "ts_ms": 1003}),
+            ("reactions", {"message_id": "u-1", "reactions": ["🫶"], "ts_ms": 1004}),
+            ("text_done", {"message_id": "m-live", "seq": 10, "status": "completed", "text": "Hello world", "ts_ms": 1005}),
+        ]
+        with client.stream("GET", f"/api/test-chat/{chat_id}/stream?after_seq=1") as s_resp:
+            assert s_resp.status_code == 200
+            assert s_resp.headers.get("cache-control") == "no-store"
+            assert s_resp.headers.get("x-accel-buffering") == "no"
+            sse_body = s_resp.read().decode("utf-8")
+        assert "event: stream_ready" in sse_body
+        assert "event: activity" in sse_body
+        assert "event: tool" in sse_body
+        assert "event: text_delta" in sse_body
+        assert "event: reactions" in sse_body
+        assert "event: stream_end" in sse_body
+
+        # Unknown chat_id stream returns 404 with no-store
+        miss_stream = client.get("/api/test-chat/tc-nonexistent/stream")
+        assert miss_stream.status_code == 404
+        assert miss_stream.headers.get("cache-control") == "no-store"
 
         # When remote delete fails temporarily, DELETE returns 202, GET /history is rejected (409), and system shows pending_cleanup=1
         stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("503"))

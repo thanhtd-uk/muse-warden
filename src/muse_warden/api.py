@@ -332,6 +332,43 @@ def create_app(
         except (VmSleepingError, TransientGatewayError) as exc:
             raise HTTPException(status_code=502, detail="Muse gateway error") from exc
 
+    @app.get("/api/test-chat/{chat_id}/stream")
+    async def stream_test_chat(
+        chat_id: str,
+        request: Request,
+        after_seq: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
+        try:
+            stream_ctx = await service.prepare_test_chat_stream(chat_id)
+        except (AccountNotFoundError, TestChatNotFoundError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Test chat or account not found"
+            ) from exc
+        except TestChatInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429, detail="Muse rate limited; try again shortly"
+            ) from exc
+        except (VmSleepingError, TransientGatewayError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+        return StreamingResponse(
+            service.stream_test_chat_events(
+                stream_ctx,
+                after_seq=after_seq,
+                is_disconnected=request.is_disconnected,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.delete("/api/test-chat/{chat_id}", response_model=TestChatCloseResponse)
     async def close_test_chat(
         chat_id: str,

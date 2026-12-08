@@ -8,8 +8,9 @@ import logging
 import os
 import random
 import secrets
+import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -59,6 +60,7 @@ from .muse_client import (
     SessionStartUnknownError,
     TransientGatewayError,
     VmSleepingError,
+    normalize_reaction_emojis,
 )
 from .runtime import AccountRuntime, AdaptiveLimiter, CircuitBreaker, apply_jitter, full_jitter_backoff
 from .sse import EventBroker
@@ -128,6 +130,8 @@ class MuseAccountService:
         self._test_chat_prompts: dict[str, _VolatilePromptState] = {}
         self._test_chat_first_sent: set[str] = set()
         self._active_test_chat_tasks: set[asyncio.Task[Any]] = set()
+        self._test_chat_streams: dict[str, threading.Event] = {}
+        self._max_test_chat_streams: int = 2
         self._wake_all_task: asyncio.Task[None] | None = None
         self._wake_all_cancel = asyncio.Event()
         self._wake_all_state = WakeAllStatusPublic(
@@ -149,7 +153,14 @@ class MuseAccountService:
             self._runtimes[account_id] = rt
         return rt
 
+    def _stop_test_chat_stream(self, chat_id: str) -> None:
+        ev = self._test_chat_streams.pop(chat_id, None)
+        if ev is not None:
+            ev.set()
+
     async def shutdown(self) -> None:
+        for cid in list(self._test_chat_streams.keys()):
+            self._stop_test_chat_stream(cid)
         if self._wake_all_task and not self._wake_all_task.done():
             self._wake_all_cancel.set()
             self._wake_all_task.cancel()
@@ -2091,6 +2102,25 @@ class MuseAccountService:
             if not text and not badges:
                 continue
 
+            ev_for_react = raw_by_seq.get(seq) if isinstance(seq, int) else None
+            react_payload = (
+                (ev_for_react.get("payload") or {})
+                if isinstance(ev_for_react, dict)
+                else {}
+            )
+            reactions = (
+                normalize_reaction_emojis(
+                    [
+                        ev_for_react.get("reaction_emoji"),
+                        ev_for_react.get("reactions"),
+                        react_payload.get("reaction_emoji"),
+                        react_payload.get("reactions"),
+                    ]
+                )
+                if isinstance(ev_for_react, dict)
+                else []
+            )
+
             out.append(
                 TestChatMessagePublic(
                     seq=seq,
@@ -2100,6 +2130,7 @@ class MuseAccountService:
                     at_ms=m.get("at_ms"),
                     final=bool(m.get("final", True)),
                     media_badges=badges,
+                    reactions=reactions,
                 )
             )
         return out
@@ -2323,6 +2354,177 @@ class MuseAccountService:
                     expires_at=new_exp,
                 )
 
+    async def prepare_test_chat_stream(self, chat_id: str) -> dict[str, str]:
+        """Validate session state and return credentials without holding AccountRuntime.lock."""
+        sess = self.db.get_test_chat_session(chat_id)
+        if not sess:
+            raise TestChatNotFoundError(chat_id)
+        if sess["state"] != TestChatState.ACTIVE.value:
+            raise TestChatInvalidStateError("Test chat is not active.")
+        if sess["expires_at"] <= time.time():
+            raise TestChatInvalidStateError("Test chat session expired.")
+        muse_session_id = (sess.get("muse_session_id") or "").strip()
+        if not muse_session_id:
+            raise TestChatInvalidStateError("Missing remote Muse session_id.")
+
+        account_id = sess["account_id"]
+        acc = self.db.get_account(account_id)
+        if not acc:
+            raise AccountNotFoundError(account_id)
+        if not acc["enabled"] or acc["status"] != AccountStatus.ALIVE.value:
+            raise TestChatInvalidStateError(
+                f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
+            )
+
+        vm_id = sess["vm_id"]
+        cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+        cached = self._load_cached_tokens(acc)
+        if (
+            cached
+            and cached.get("vm_id") == vm_id
+            and cached.get("access_token")
+            and cached.get("hatch_token")
+        ):
+            access_token = str(cached["access_token"])
+            hatch_token = str(cached["hatch_token"])
+        else:
+            async with self.limiter.interactive_slot():
+                async with self._runtime(account_id).lock:
+                    fresh_acc = self.db.get_account(account_id)
+                    if not fresh_acc:
+                        raise AccountNotFoundError(account_id)
+                    access_token, hatch_token, _, _ = await self._resolve_tokens(
+                        fresh_acc,
+                        cookies,
+                        force_refresh=False,
+                        need_hatch=True,
+                        target_vm_id=vm_id,
+                        timeout=10.0,
+                    )
+        assert hatch_token is not None
+        return {
+            "chat_id": chat_id,
+            "account_id": account_id,
+            "vm_id": vm_id,
+            "muse_session_id": muse_session_id,
+            "cookies": cookies,
+            "access_token": access_token,
+            "hatch_token": hatch_token,
+        }
+
+    async def stream_test_chat_events(
+        self,
+        stream_ctx: dict[str, str],
+        *,
+        after_seq: int = 0,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> AsyncIterator[str]:
+        """Bridge a lock-free dedicated WS stream to SSE frames without blocking keep-alive."""
+        chat_id = stream_ctx["chat_id"]
+        account_id = stream_ctx["account_id"]
+        vm_id = stream_ctx["vm_id"]
+        muse_session_id = stream_ctx["muse_session_id"]
+        cookies = stream_ctx["cookies"]
+        access_token = stream_ctx["access_token"]
+        hatch_token = stream_ctx["hatch_token"]
+
+        existing = self._test_chat_streams.pop(chat_id, None)
+        if existing is not None:
+            existing.set()
+        if len(self._test_chat_streams) >= self._max_test_chat_streams:
+            yield 'event: stream_error\ndata: {"reason":"busy"}\n\n'
+            return
+
+        stop_event = threading.Event()
+        self._test_chat_streams[chat_id] = stop_event
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue(maxsize=256)
+
+        def _enqueue(item: tuple[str, dict[str, Any]] | None) -> None:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                if item is not None:
+                    return
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+        def _push(name: str, payload: dict[str, Any]) -> None:
+            if stop_event.is_set():
+                return
+            try:
+                loop.call_soon_threadsafe(_enqueue, (name, payload))
+            except RuntimeError:
+                pass
+
+        def _worker() -> None:
+            try:
+                self.client.stream_test_events_sync(
+                    cookies,
+                    vm_id,
+                    access_token,
+                    hatch_token,
+                    muse_session_id,
+                    stop_event,
+                    _push,
+                    after_chat_event_seq=after_seq,
+                    max_duration_sec=240.0,
+                )
+            except GatewayUpgradeAuthError:
+                self.db.update_account(account_id, {"cached_tokens_enc": None})
+                _push("stream_error", {"reason": "auth_retry"})
+            except CookieExpiredError:
+                self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                _push("stream_error", {"reason": "cookie_expired"})
+            except SessionNotFoundError:
+                _push("stream_error", {"reason": "session_not_found"})
+            except Exception as exc:
+                if not stop_event.is_set():
+                    _push(
+                        "stream_error",
+                        {"reason": "upstream_error", "detail": sanitize_error(str(exc), max_len=100)},
+                    )
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_enqueue, None)
+                except RuntimeError:
+                    pass
+
+        thread = threading.Thread(
+            target=_worker,
+            name=f"tc-stream-{chat_id[:10]}",
+            daemon=True,
+        )
+        thread.start()
+
+        try:
+            while not stop_event.is_set():
+                if is_disconnected is not None and await is_disconnected():
+                    break
+                latest = self.db.get_test_chat_session(chat_id)
+                if not latest or latest["state"] != TestChatState.ACTIVE.value or latest["expires_at"] <= time.time():
+                    break
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if is_disconnected is not None and await is_disconnected():
+                        break
+                    yield ": ping\n\n"
+                    continue
+                if item is None:
+                    yield 'event: stream_end\ndata: {"reason":"closed"}\n\n'
+                    break
+                ev_name, payload = item
+                yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            stop_event.set()
+            if self._test_chat_streams.get(chat_id) is stop_event:
+                self._test_chat_streams.pop(chat_id, None)
+
     async def _attempt_remote_delete_locked(
         self,
         chat_id: str,
@@ -2434,6 +2636,7 @@ class MuseAccountService:
     async def _close_test_chat_impl(
         self, chat_id: str, *, force_dismiss_unknown: bool = False
     ) -> TestChatCloseResponse:
+        self._stop_test_chat_stream(chat_id)
         self._clear_test_chat_ram(chat_id)
         sess = self.db.get_test_chat_session(chat_id)
         if not sess:
@@ -2590,6 +2793,7 @@ class MuseAccountService:
                             {"state": TestChatState.CLOSING.value, "next_cleanup_at": now},
                             expected_states=(TestChatState.ACTIVE.value,),
                         )
+                        self._stop_test_chat_stream(cid)
                         self._clear_test_chat_ram(cid)
                         changed = True
                     elif latest["state"] == TestChatState.CLOSING.value:

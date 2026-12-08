@@ -95,6 +95,50 @@ def parse_retry_after(header_value: str | None) -> float | None:
         return None
 
 
+_CUSTOM_HATCH_REACTIONS = {
+    "hatch:facebook_thumbs_up_v1": "👍",
+    "hatch:heart_v1": "🫶",
+}
+
+
+def normalize_reaction_emojis(raw: Any) -> list[str]:
+    """Normalize Muse message reaction emojis (including Hatch custom reaction tokens)."""
+    candidates: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, str):
+            item = val.strip()
+            if not item:
+                return
+            if item in _CUSTOM_HATCH_REACTIONS:
+                candidates.append(_CUSTOM_HATCH_REACTIONS[item])
+            elif not item.startswith("hatch:"):
+                candidates.append(item[:16])
+            return
+        if isinstance(val, dict):
+            for key in ("emoji", "reaction", "value", "kind"):
+                if val.get(key) is not None:
+                    _collect(val.get(key))
+                    return
+            return
+        if isinstance(val, (list, tuple)):
+            for entry in val:
+                _collect(entry)
+
+    _collect(raw)
+    seen: set[str] = set()
+    out: list[str] = []
+    for em in candidates:
+        if em not in seen:
+            seen.add(em)
+            out.append(em)
+            if len(out) >= 12:
+                break
+    return out
+
+
 class _ProxiedGateway(Gateway):
     """Gateway subclass routing wss://hatch.metaaivm.com through an explicit proxy URL."""
 
@@ -1008,5 +1052,311 @@ class MuseClient:
             raise TransientGatewayError(
                 f"session.delete conflict after cancel/deny: {sanitize_error(str(last_err))}"
             ) from last_err
+        finally:
+            gw.close()
+
+    @classmethod
+    def _normalize_subscribe_event(
+        cls, raw: Any, session_id: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Strictly scope and normalize a chat.subscribe NDJSON record for Test Chat."""
+        if not isinstance(raw, dict):
+            return None
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+
+        ev_name = str(raw.get("event") or raw.get("event_name") or "").strip()
+        if not ev_name:
+            return None
+        payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else raw
+        ts_raw = raw.get("ts_ms") if raw.get("ts_ms") is not None else payload.get("ts_ms")
+        ts_ms = int(ts_raw) if isinstance(ts_raw, (int, float)) else int(time.time() * 1000)
+
+        if ev_name == "approvals.snapshot":
+            scoped = cls._extract_scoped_approvals(payload, sid)
+            return ("approvals", {"pending_approvals": scoped, "ts_ms": ts_ms})
+
+        ev_sid = ""
+        for container in (payload, raw):
+            if not isinstance(container, dict):
+                continue
+            for key in ("session_id", "thread_id"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    ev_sid = val.strip()
+                    break
+            if ev_sid:
+                break
+
+        ev_is_thread: bool | None = None
+        if isinstance(payload, dict) and isinstance(payload.get("is_thread"), bool):
+            ev_is_thread = payload.get("is_thread")
+        elif isinstance(raw.get("is_thread"), bool):
+            ev_is_thread = raw.get("is_thread")
+
+        if ev_is_thread is False:
+            return None
+        if ev_sid and ev_sid != sid:
+            return None
+        if ev_name in ("reactions.updated", "agent.status", "task.status") and ev_sid != sid:
+            return None
+
+        if ev_name == "agent.status":
+            code = str(payload.get("activity_code") or "").strip()[:80]
+            text = str(payload.get("activity_text") or "").strip()[:160]
+            detail = str(payload.get("activity_detail") or "").strip()[:200]
+            emoji = payload.get("activity_emoji")
+            if not text and not code:
+                return None
+            return (
+                "activity",
+                {
+                    "code": code,
+                    "text": text,
+                    "emoji": str(emoji).strip()[:16] if isinstance(emoji, str) and emoji.strip() else None,
+                    "detail": detail,
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "task.status":
+            status_val = str(payload.get("status") or "").strip().lower()
+            if not status_val:
+                return None
+            return (
+                "activity",
+                {
+                    "code": f"task:{status_val[:60]}",
+                    "text": status_val.replace("_", " ").capitalize()[:120],
+                    "emoji": None,
+                    "detail": "",
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "delta.tool_start":
+            name = str(payload.get("name") or payload.get("tool_type") or "tool").strip()[:100]
+            return (
+                "tool",
+                {
+                    "phase": "start",
+                    "tool_id": str(payload.get("tool_id") or "").strip()[:120],
+                    "name": name or "tool",
+                    "summary": str(payload.get("summary") or "").strip()[:200],
+                    "status": "running",
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "delta.tool_done":
+            name = str(payload.get("name") or payload.get("tool_type") or "tool").strip()[:100]
+            return (
+                "tool",
+                {
+                    "phase": "done",
+                    "tool_id": str(payload.get("tool_id") or "").strip()[:120],
+                    "name": name or "tool",
+                    "summary": str(payload.get("summary") or "").strip()[:200],
+                    "status": str(payload.get("status") or "completed").strip()[:40],
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "delta.message_start":
+            seq_val = payload.get("message_seq") or payload.get("seq") or raw.get("seq")
+            return (
+                "text_start",
+                {
+                    "message_id": str(payload.get("message_id") or "").strip()[:120],
+                    "seq": int(seq_val) if isinstance(seq_val, int) else None,
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "delta.text_append":
+            chunk = payload.get("text")
+            if not isinstance(chunk, str) or not chunk:
+                return None
+            seq_val = payload.get("message_seq") or payload.get("seq") or raw.get("seq")
+            return (
+                "text_delta",
+                {
+                    "message_id": str(payload.get("message_id") or "").strip()[:120],
+                    "seq": int(seq_val) if isinstance(seq_val, int) else None,
+                    "text": chunk,
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "delta.message_done":
+            seq_val = payload.get("message_seq") or payload.get("seq") or raw.get("seq")
+            content = payload.get("display_text") or payload.get("content") or ""
+            return (
+                "text_done",
+                {
+                    "message_id": str(payload.get("message_id") or "").strip()[:120],
+                    "seq": int(seq_val) if isinstance(seq_val, int) else None,
+                    "status": str(payload.get("status") or "completed").strip()[:40],
+                    "text": content if isinstance(content, str) else "",
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name == "reactions.updated":
+            mid = str(payload.get("message_id") or "").strip()[:120]
+            if not mid:
+                return None
+            raw_react = (
+                payload.get("reactions")
+                if "reactions" in payload
+                else payload.get("reaction_emoji")
+            )
+            return (
+                "reactions",
+                {
+                    "message_id": mid,
+                    "reactions": normalize_reaction_emojis(raw_react),
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        if ev_name in ("delta.presentation", "message.user", "message.assistant"):
+            seq_val = payload.get("seq") or raw.get("seq")
+            return (
+                "history_hint",
+                {
+                    "event": ev_name,
+                    "seq": int(seq_val) if isinstance(seq_val, int) else None,
+                    "ts_ms": ts_ms,
+                },
+            )
+
+        return None
+
+    def stream_test_events_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        stop_event: threading.Event,
+        on_event: Callable[[str, dict[str, Any]], None],
+        *,
+        after_chat_event_seq: int = 0,
+        max_duration_sec: float = 240.0,
+        connect_timeout: float | None = None,
+    ) -> None:
+        """Open a dedicated cancellable chat.subscribe stream scoped to `session_id`."""
+        sid = self._require_session_id(session_id)
+        conn_timeout = (
+            self.gateway_timeout_sec if connect_timeout is None else max(1.0, float(connect_timeout))
+        )
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=conn_timeout
+        )
+        end_deadline = time.monotonic() + max(10.0, float(max_duration_sec))
+        try:
+            body = {
+                "after_stream_seq": 0,
+                "after_chat_event_seq": max(0, int(after_chat_event_seq)),
+                "capabilities": [
+                    "chat_cancel",
+                    "delta_stream",
+                    "custom_reactions",
+                    "custom_reactions_facebook_thumbs_up_v1",
+                ],
+                "session_id": sid,
+            }
+            stream_id = gw._open("chat.subscribe", body=body)
+            buf = b""
+            status: int | None = None
+            err_chunks: list[bytes] = []
+            ready_emitted = False
+
+            def _emit_line(line_bytes: bytes) -> None:
+                text = line_bytes.decode("utf-8", "replace").strip()
+                if not text:
+                    return
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    return
+                norm = self._normalize_subscribe_event(parsed, sid)
+                if norm is not None:
+                    on_event(norm[0], norm[1])
+
+            while not stop_event.is_set():
+                rem = end_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    sf = gw._read_frame(deadline=time.monotonic() + min(1.0, rem))
+                except TimeoutError:
+                    continue
+                except GatewayError as exc:
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+                except Exception as exc:
+                    if stop_event.is_set():
+                        break
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+                if sf.stream_id != stream_id:
+                    continue
+                kind = sf.WhichOneof("kind")
+                if kind == "response":
+                    status = int(sf.response.status)
+                    chunk = bytes(sf.response.body)
+                    if 200 <= status < 300:
+                        if not ready_emitted:
+                            ready_emitted = True
+                            on_event(
+                                "stream_ready",
+                                {"muse_session_id": sid, "ts_ms": int(time.time() * 1000)},
+                            )
+                        if chunk:
+                            buf += chunk
+                    else:
+                        if chunk:
+                            err_chunks.append(chunk)
+                    done = bool(sf.response.end_body)
+                elif kind == "body_chunk" and status is not None:
+                    chunk = bytes(sf.body_chunk.data)
+                    if 200 <= status < 300:
+                        if chunk:
+                            buf += chunk
+                    elif chunk:
+                        err_chunks.append(chunk)
+                    done = bool(sf.body_chunk.end_body)
+                elif kind == "reset":
+                    break
+                else:
+                    continue
+
+                if status is not None and not (200 <= status < 300):
+                    if done or err_chunks:
+                        err_text = b"".join(err_chunks)[:500].decode("utf-8", "replace")
+                        gw_err = GatewayError(status, err_text)
+                        if self._is_session_missing_error(gw_err):
+                            raise SessionNotFoundError(f"Session `{sid}` not found on VM")
+                        if status == 429:
+                            raise RateLimitError("chat.subscribe rate limited")
+                        raise TransientGatewayError(sanitize_error(str(gw_err)))
+                    continue
+
+                if len(buf) > 512 * 1024:
+                    buf = buf[-(128 * 1024) :]
+
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.strip():
+                        _emit_line(line)
+
+                if done:
+                    break
+
+            if buf.strip() and not stop_event.is_set():
+                _emit_line(buf)
         finally:
             gw.close()
