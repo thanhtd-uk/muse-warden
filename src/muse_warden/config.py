@@ -53,7 +53,7 @@ class Settings(BaseSettings):
         default="hybrid", alias="WARDEN_PROXY_WSS_MODE"
     )
 
-    # Concurrency & Scheduling (tuned for Oracle ARM 1 OCPU / 6GB RAM)
+    # Concurrency & Scheduling (tuned for Oracle ARM 2 OCPU / 6GB RAM)
     warden_default_interval_sec: int = Field(
         default=600, alias="WARDEN_DEFAULT_INTERVAL_SEC", ge=60, le=86400
     )
