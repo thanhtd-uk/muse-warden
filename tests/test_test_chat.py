@@ -1,0 +1,634 @@
+import asyncio
+import json
+import sqlite3
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from muse_cli.gateway import GatewayError
+
+from muse_warden import muse_client
+from muse_warden.alerts import AlertNotifier
+from muse_warden.api import create_app
+from muse_warden.config import Settings
+from muse_warden.crypto import SecretBox, generate_master_key
+from muse_warden.db import Database
+from muse_warden.models import AccountCreate, AccountStatus
+from muse_warden.models import TestChatState as _TestChatState
+from muse_warden.muse_client import (
+    CookieExpiredError,
+    GatewayWakeNeededError,
+    MuseClient,
+    SendDeliveryUnknownError,
+    SessionNotFoundError,
+    SessionStartUnknownError,
+    TransientGatewayError,
+)
+from muse_warden.service import MuseAccountService
+from muse_warden.service import TestChatCleanupPendingError as _TestChatCleanupPendingError
+from muse_warden.service import TestChatInvalidStateError as _TestChatInvalidStateError
+from muse_warden.sse import EventBroker
+
+
+class StubChatClient:
+    def __init__(self):
+        self.access_token = "at_tok"
+        self.vm_id = "vm-tc"
+        self.hatch_token = "ht_tok"
+        self.start_calls = []
+        self.send_calls = []
+        self.history_calls = []
+        self.delete_calls = []
+        self.wake_calls = []
+        self.events_by_session: dict[str, list[dict]] = {}
+        self.next_seq = 1
+        self.start_behavior = None
+        self.send_behavior = None
+        self.history_behavior = None
+        self.delete_behavior = None
+
+    def fetch_access_token(self, cookies, timeout=None):
+        if "expired" in cookies:
+            raise CookieExpiredError("401 invalid")
+        return self.access_token
+
+    def fetch_session_info(self, cookies, timeout=None):
+        return {"vm_id": self.vm_id}
+
+    def fetch_hatch_token(self, cookies, access_token, vm_id, timeout=None):
+        return self.hatch_token
+
+    def wake_vm(self, cookies, access_token, vm_id, retry_count=0, timeout=None):
+        self.wake_calls.append((vm_id, access_token, retry_count))
+        return {"ok": True}
+
+    def probe_gateway(self, cookies, vm_id, access_token, hatch_token, fetch_identity=False):
+        return {"health": {"ok": True}, "identity": {"name": "Muse"}}
+
+    def start_test_session_sync(
+        self, cookies, vm_id, access_token, hatch_token, title="[warden-test]", timeout=None, on_created=None
+    ):
+        self.start_calls.append((vm_id, title, timeout))
+        if self.start_behavior:
+            sid = self.start_behavior(vm_id, title, timeout)
+            if on_created:
+                on_created(sid)
+            return sid
+        sid = f"sess-{len(self.start_calls)}"
+        self.events_by_session.setdefault(sid, [])
+        if on_created:
+            on_created(sid)
+        return sid
+
+    def send_test_message_sync(
+        self, cookies, vm_id, node_id, access_token, hatch_token, session_id, text, timeout=None
+    ):
+        self.send_calls.append((vm_id, session_id, text, timeout))
+        if self.send_behavior:
+            return self.send_behavior(vm_id, session_id, text, timeout)
+        evs = self.events_by_session.setdefault(session_id, [])
+        seq_u = self.next_seq
+        self.next_seq += 1
+        evs.append(
+            {
+                "seq": seq_u,
+                "event_name": "message.user",
+                "payload": {"role": "user", "message_id": f"u-{seq_u}", "display_text": text},
+            }
+        )
+        seq_a = self.next_seq
+        self.next_seq += 1
+        evs.append(
+            {
+                "seq": seq_a,
+                "event_name": "message.assistant",
+                "payload": {
+                    "role": "assistant",
+                    "message_id": f"a-{seq_a}",
+                    "display_text": f"reply:{text}",
+                    "status": "completed",
+                },
+            }
+        )
+        return {"sent": True}
+
+    def fetch_test_history_sync(
+        self, cookies, vm_id, access_token, hatch_token, session_id, limit=40, timeout=None
+    ):
+        self.history_calls.append((vm_id, session_id, limit, timeout))
+        if self.history_behavior:
+            return self.history_behavior(vm_id, session_id, limit, timeout)
+        return list(self.events_by_session.get(session_id, []))[-limit:]
+
+    def delete_test_session_sync(
+        self, cookies, vm_id, access_token, hatch_token, session_id, timeout=None
+    ):
+        self.delete_calls.append((vm_id, session_id, timeout))
+        if self.delete_behavior:
+            return self.delete_behavior(vm_id, session_id, timeout)
+        self.events_by_session.pop(session_id, None)
+        return True
+
+
+def _build_service(tmp_path, client=None, idle_ttl=900):
+    key = generate_master_key()
+    settings = Settings(
+        _env_file=None,
+        WARDEN_MASTER_KEY=key,
+        WARDEN_DB_PATH=str(tmp_path / "tc.db"),
+        WARDEN_AUTH_MODE="none",
+        WARDEN_TEST_CHAT_IDLE_TTL_SEC=idle_ttl,
+    )
+    db = Database(settings.warden_db_path)
+    box = SecretBox(key)
+    stub = client or StubChatClient()
+    svc = MuseAccountService(settings, db, box, stub, AlertNotifier(), EventBroker())
+    return svc, stub, db
+
+
+# -- MuseClient Unit Tests ----------------------------------------------------
+
+
+def test_muse_client_test_chat_methods_and_error_mapping(monkeypatch):
+    calls = []
+
+    class FakeGw:
+        def __init__(self, *_a, **_kw):
+            self.closed = False
+
+        def call_json(self, method, path_params=None, body=None, query=None, timeout=30):
+            calls.append(("call_json", method, body, timeout))
+            if method == "session.start":
+                if start_mode == "timeout":
+                    raise TimeoutError("start timed out")
+                if start_mode == "bad_req":
+                    raise GatewayError(400, "bad")
+                return {"session_id": "s-123"}
+            if method == "session.rename":
+                raise GatewayError(500, "rename flaky")
+            if method == "chat.history":
+                if hist_mode == "404":
+                    raise GatewayError(404, '{"error":{"code":"not_found"}}')
+                return {
+                    "chat_events": [
+                        {"seq": 5, "event_name": "message.assistant"},
+                        {"seq": 2, "event_name": "message.user"},
+                    ]
+                }
+            if method == "session.delete":
+                if del_mode == "404":
+                    raise GatewayError(404, "session not found")
+                return {"ok": True}
+            return {}
+
+        def request(self, method, path_params=None, body=None, query=None, timeout=30, route=None):
+            calls.append(("request", method, body, timeout))
+            if send_mode == "404":
+                raise GatewayError(404, "session not found")
+            if send_mode == "reset":
+                raise GatewayError(-1, "stream reset")
+            if send_mode == "timeout":
+                raise TimeoutError("echo timed out")
+            return b'{"ok":true}\n'
+
+        def close(self):
+            self.closed = True
+
+    start_mode = "ok"
+    send_mode = "ok"
+    hist_mode = "ok"
+    del_mode = "ok"
+    monkeypatch.setattr(muse_client, "Gateway", FakeGw)
+    client = MuseClient()
+
+    # 1. start_test_session_sync ignores rename failure and returns session_id
+    sid = client.start_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", title="[warden-test]")
+    assert sid == "s-123"
+    assert calls[0][1] == "session.start"
+    assert calls[1][1] == "session.rename"
+
+    start_mode = "timeout"
+    with pytest.raises(SessionStartUnknownError):
+        client.start_test_session_sync("hatch_sess=x", "vm-1", "at", "ht")
+    start_mode = "bad_req"
+    with pytest.raises(TransientGatewayError):
+        client.start_test_session_sync("hatch_sess=x", "vm-1", "at", "ht")
+
+    # 2. send_test_message_sync requires non-empty session_id, uses gw.request, maps 404/reset/timeout
+    with pytest.raises(ValueError):
+        client.send_test_message_sync("hatch_sess=x", "vm-1", "n1", "at", "ht", "", "hi")
+
+    assert client.send_test_message_sync("hatch_sess=x", "vm-1", "n1", "at", "ht", "s-123", "hi") == {"sent": True}
+    send_mode = "404"
+    with pytest.raises(SessionNotFoundError):
+        client.send_test_message_sync("hatch_sess=x", "vm-1", "n1", "at", "ht", "s-123", "hi")
+    send_mode = "reset"
+    with pytest.raises(SendDeliveryUnknownError):
+        client.send_test_message_sync("hatch_sess=x", "vm-1", "n1", "at", "ht", "s-123", "hi")
+    send_mode = "timeout"
+    with pytest.raises(SendDeliveryUnknownError):
+        client.send_test_message_sync("hatch_sess=x", "vm-1", "n1", "at", "ht", "s-123", "hi")
+
+    # 3. fetch_test_history_sync sorts ascending by seq and maps 404
+    with pytest.raises(ValueError):
+        client.fetch_test_history_sync("hatch_sess=x", "vm-1", "at", "ht", "   ")
+    evs = client.fetch_test_history_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123")
+    assert [e["seq"] for e in evs] == [2, 5]
+    hist_mode = "404"
+    with pytest.raises(SessionNotFoundError):
+        client.fetch_test_history_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123")
+
+    # 4. delete_test_session_sync requires session_id, treats 404 as deleted, NEVER treats 500 dependency_not_found as deleted
+    with pytest.raises(ValueError):
+        client.delete_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", "")
+    del_mode = "404"
+    assert client.delete_test_session_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123") is True
+    assert MuseClient._is_session_missing_error(GatewayError(500, '{"error":{"code":"dependency_not_found"}}')) is False
+    assert MuseClient._is_session_missing_error(GatewayError(404, '{"error":{"code":"not_found"}}')) is True
+
+
+# -- Service State Machine, Burst, Auto-Wake, Prompt, Sweeper -----------------
+
+
+async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projection(tmp_path):
+    svc, stub, db = _build_service(tmp_path)
+    try:
+        acc = await svc.create_account(
+            AccountCreate(name="AliveAcc", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True)
+        )
+        # Cannot start Test Chat when status is NEW (must be ALIVE)
+        with pytest.raises(_TestChatInvalidStateError):
+            await svc.create_test_chat(acc.id)
+
+        await svc.probe_account(acc.id)
+        events_before = len(db.list_events(acc.id, limit=200))
+
+        # 1. Lazy creation does 0 Muse calls; closing clean `new` session does 0 Muse calls
+        tc_unused = await svc.create_test_chat(acc.id)
+        assert stub.start_calls == []
+        close_unused = await svc.close_test_chat(tc_unused.chat_id)
+        assert close_unused.deleted is True
+        assert stub.delete_calls == []
+        assert db.get_test_chat_session(tc_unused.chat_id) is None
+
+        # 2. Active chat with optional System Prompt + burst sends ("chat dồn")
+        tc = await svc.create_test_chat(acc.id)
+        r1 = await svc.send_test_chat_message(tc.chat_id, "first msg", instructions="Be concise.")
+        assert r1.status == "sent"
+        assert r1.muse_session_id == "sess-1"
+        assert r1.instructions_applied is True
+        assert "[Session Instructions]\nBe concise.\n[/Session Instructions]\n\nfirst msg" == stub.send_calls[0][2]
+
+        # Burst 2nd message + identical literal text to verify non-regex exact seq binding
+        r2 = await svc.send_test_chat_message(tc.chat_id, "first msg", instructions="Ignored later")
+        assert r2.status == "sent"
+        assert len(stub.start_calls) == 1
+        assert stub.send_calls[1][2] == "first msg"
+
+        # Inject a 3rd message containing literal "[Session Instructions]" and a delta.presentation image event
+        stub.events_by_session["sess-1"].append(
+            {
+                "seq": 99,
+                "event_name": "message.user",
+                "payload": {
+                    "role": "user",
+                    "message_id": "u-99",
+                    "display_text": "[Session Instructions]\nuser literal\n[/Session Instructions]\n\nhello",
+                },
+            }
+        )
+        stub.events_by_session["sess-1"].append(
+            {
+                "seq": 100,
+                "event_name": "delta.presentation",
+                "payload": {
+                    "role": "assistant",
+                    "message_id": "p-100",
+                    "kind": "image",
+                    "data": {
+                        "images": [{"path": "sandbox://workspace/chart.png", "label": "chart.png"}]
+                    },
+                },
+            }
+        )
+
+        # History GET does NOT renew expires_at
+        sess_before_hist = db.get_test_chat_session(tc.chat_id)
+        assert sess_before_hist is not None
+        hist = await svc.get_test_chat_history(tc.chat_id)
+        sess_after_hist = db.get_test_chat_session(tc.chat_id)
+        assert sess_after_hist is not None
+        assert sess_after_hist["expires_at"] == sess_before_hist["expires_at"]
+
+        user_msgs = [m for m in hist.messages if m.role == "user"]
+        assert user_msgs[0].text == "first msg"
+        assert user_msgs[1].text == "first msg"
+        assert "[Session Instructions]" in user_msgs[2].text  # preserved verbatim!
+        pres_msgs = [m for m in hist.messages if m.media_badges]
+        assert len(pres_msgs) == 1
+        assert "preview unavailable in Test Chat (chart.png)" in pres_msgs[0].media_badges[0]
+
+        # Verify ZERO chat content or prompt stored anywhere in SQLite
+        raw_dump = json.dumps(db.get_test_chat_session(tc.chat_id))
+        assert "Be concise" not in raw_dump
+        assert "first msg" not in raw_dump
+
+        # Close deletes both Muse side chat and DB row, and clears RAM
+        closed = await svc.close_test_chat(tc.chat_id)
+        assert closed.deleted is True
+        assert stub.delete_calls == [("vm-tc", "sess-1", 12.0)]
+        assert db.get_test_chat_session(tc.chat_id) is None
+        assert tc.chat_id not in svc._test_chat_prompts
+
+        # Zero trace in account_events!
+        assert len(db.list_events(acc.id, limit=200)) == events_before
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+async def test_auto_wake_within_budget_and_delivery_unknown_never_replays(tmp_path, monkeypatch):
+    async def fast_sleep(_secs):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    svc, stub, db = _build_service(tmp_path)
+    try:
+        acc = await svc.create_account(
+            AccountCreate(name="WakeChat", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True)
+        )
+        await svc.probe_account(acc.id)
+        orig_last_alive = db.get_account(acc.id)["last_alive_at"]
+        orig_events = len(db.list_events(acc.id, limit=200))
+
+        # 1st attempt to start_test_session hits WS 502 (VM hibernated), wake_vm runs, 2nd succeeds
+        start_attempts = 0
+
+        def flaky_start(vm_id, title, timeout):
+            nonlocal start_attempts
+            start_attempts += 1
+            if start_attempts == 1:
+                raise GatewayWakeNeededError("Refused WebSocket upgrade: 502")
+            sid = "sess-woke"
+            stub.events_by_session[sid] = []
+            return sid
+
+        stub.start_behavior = flaky_start
+        tc = await svc.create_test_chat(acc.id)
+        res = await svc.send_test_chat_message(tc.chat_id, "ping after sleep")
+        assert res.status == "sent"
+        assert res.woke_vm is True
+        assert res.wake_ms is not None and res.wake_ms >= 0
+        assert len(stub.wake_calls) == 1
+        # Health timestamps & account_events remain probe-owned
+        assert db.get_account(acc.id)["last_alive_at"] == orig_last_alive
+        assert len(db.list_events(acc.id, limit=200)) == orig_events
+
+        # 400 "message rejected" TransientGatewayError must NOT trigger token refresh + second send
+        send_count_before_rej = len(stub.send_calls)
+        stub.send_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("message rejected"))
+        with pytest.raises(TransientGatewayError):
+            await svc.send_test_chat_message(tc.chat_id, "rejected msg")
+        assert len(stub.send_calls) == send_count_before_rej + 1
+
+        # SendDeliveryUnknownError returns delivery_unknown WITHOUT replaying chat.stream
+        send_count_before = len(stub.send_calls)
+        stub.send_behavior = lambda *_a: (_ for _ in ()).throw(SendDeliveryUnknownError("reset"))
+        res2 = await svc.send_test_chat_message(tc.chat_id, "ambiguous msg")
+        assert res2.status == "delivery_unknown"
+        assert len(stub.send_calls) == send_count_before + 1
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+async def test_close_race_during_session_start_triggers_immediate_cleanup(tmp_path):
+    svc, stub, db = _build_service(tmp_path)
+    try:
+        acc = await svc.create_account(
+            AccountCreate(name="RaceAcc", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True)
+        )
+        await svc.probe_account(acc.id)
+        tc = await svc.create_test_chat(acc.id)
+
+        start_entered = asyncio.Event()
+        release_start = asyncio.Event()
+
+        async def blocking_run_io(fn, *args, **kwargs):
+            if fn == stub.start_test_session_sync:
+                start_entered.set()
+                await release_start.wait()
+            return fn(*args, **kwargs)
+
+        svc._run_io = blocking_run_io  # type: ignore[method-assign]
+
+        send_task = asyncio.create_task(svc.send_test_chat_message(tc.chat_id, "hello"))
+        await start_entered.wait()
+
+        # Close arrives while session.start is in flight -> non-blocking transition to closing_starting
+        close_res = await asyncio.wait_for(svc.close_test_chat(tc.chat_id), timeout=0.5)
+        assert close_res.deleted is False
+        assert close_res.state == _TestChatState.CLOSING_STARTING.value
+        assert close_res.pending_cleanup is True
+
+        # Unblock session.start -> send_task persists ID, sees closing_starting, immediately deletes remotely!
+        release_start.set()
+        with pytest.raises(_TestChatInvalidStateError):
+            await send_task
+
+        assert len(stub.delete_calls) == 1
+        assert stub.delete_calls[0][1] == "sess-1"
+        assert db.get_test_chat_session(tc.chat_id) is None
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+async def test_startup_recovery_sweeper_and_delete_account_restrict(tmp_path):
+    svc, stub, db = _build_service(tmp_path, idle_ttl=60)
+    try:
+        acc = await svc.create_account(
+            AccountCreate(name="SweepAcc", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True)
+        )
+        await svc.probe_account(acc.id)
+
+        # Seed rows simulating crash recovery states
+        now = time.time()
+        db.create_test_chat_session(
+            {
+                "chat_id": "tc-new",
+                "account_id": acc.id,
+                "vm_id": "vm-tc",
+                "state": "new",
+                "last_activity_at": now,
+                "expires_at": now + 60,
+            }
+        )
+        db.create_test_chat_session(
+            {
+                "chat_id": "tc-start-no-id",
+                "account_id": acc.id,
+                "vm_id": "vm-tc",
+                "state": "starting",
+                "last_activity_at": now,
+                "expires_at": now + 60,
+            }
+        )
+        db.create_test_chat_session(
+            {
+                "chat_id": "tc-start-with-id",
+                "account_id": acc.id,
+                "vm_id": "vm-tc",
+                "muse_session_id": "sess-orphan",
+                "state": "closing_starting",
+                "last_activity_at": now,
+                "expires_at": now + 60,
+            }
+        )
+        db.create_test_chat_session(
+            {
+                "chat_id": "tc-active-orphan",
+                "account_id": acc.id,
+                "vm_id": "vm-tc",
+                "muse_session_id": "sess-active-orphan",
+                "state": "active",
+                "last_activity_at": now,
+                "expires_at": now + 60,
+            }
+        )
+        rec = svc.startup_recover_test_chats()
+        assert rec == {"deleted_new": 1, "marked_start_unknown": 1, "recovered_closing": 2}
+        assert db.get_test_chat_session("tc-new") is None
+        assert db.get_test_chat_session("tc-start-no-id")["state"] == "start_unknown"
+        assert db.get_test_chat_session("tc-start-with-id")["state"] == "closing"
+        assert db.get_test_chat_session("tc-active-orphan")["state"] == "closing"
+
+        # Dismiss start_unknown via force=True, then test sweeper on expired active + closing
+        dismissed = await svc.close_test_chat("tc-start-no-id", force_dismiss_unknown=True)
+        assert dismissed.deleted is True
+
+        # Active session expires -> sweeper transitions & deletes on Muse
+        tc_act = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(tc_act.chat_id, "hi")
+        sweep_now = time.time() + 1.0
+        db.update_test_chat_session(tc_act.chat_id, {"expires_at": sweep_now - 5})
+        cleaned = await svc.sweep_test_chat_sessions(now=sweep_now)
+        assert cleaned == 3  # tc-start-with-id + tc-active-orphan + tc_act
+        assert db.count_pending_test_chat_cleanups() == 0
+
+        # CookieExpiredError parks cleanup, update_cookie resets & sweeper finishes cleanup
+        tc_parked = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(tc_parked.chat_id, "parked")
+        stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(CookieExpiredError("401 expired"))
+        parked_res = await svc.close_test_chat(tc_parked.chat_id)
+        assert parked_res.deleted is False
+        assert parked_res.error_code == "COOKIE_EXPIRED"
+        assert db.get_test_chat_session(tc_parked.chat_id)["next_cleanup_at"] is not None
+
+        stub.delete_behavior = None
+        await svc.update_cookie(acc.id, "hatch_sess=refreshed", skip_live_check=True)
+        assert await svc.sweep_test_chat_sessions(now=time.time() + 1.0) == 1
+        assert db.count_pending_test_chat_cleanups() == 0
+        await svc.probe_account(acc.id)
+
+        # ON DELETE RESTRICT protection: if remote delete fails, delete_account raises _TestChatCleanupPendingError
+        tc_locked = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(tc_locked.chat_id, "stay")
+        stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("503 down"))
+        with pytest.raises(_TestChatCleanupPendingError):
+            await svc.delete_account(acc.id)
+        assert db.get_account(acc.id) is not None  # account & cookies preserved!
+
+        # DB foreign key ON DELETE RESTRICT also enforces at SQLite layer directly
+        with pytest.raises(sqlite3.IntegrityError):
+            db.delete_account(acc.id)
+
+        # Once remote delete recovers, delete_account succeeds cleanly
+        stub.delete_behavior = None
+        assert await svc.delete_account(acc.id) is True
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
+    settings = Settings(
+        _env_file=None,
+        WARDEN_MASTER_KEY=generate_master_key(),
+        WARDEN_DB_PATH=str(tmp_path / "api_tc.db"),
+        WARDEN_AUTH_MODE="none",
+    )
+    stub = StubChatClient()
+    app = create_app(settings=settings, client_override=stub, enable_scheduler=False)
+
+    with TestClient(app) as client:
+        ui = client.get("/")
+        assert ui.status_code == 200
+        assert "Test Chat" in ui.text
+        assert "End &amp; Delete" in ui.text
+        assert ':disabled="isBusy(acc.id)"' in ui.text
+        assert "cdn.jsdelivr.net" not in ui.text
+
+        acc = client.post(
+            "/api/accounts",
+            json={"name": "Muse TC", "cookies": "hatch_sess=valid_cookie"},
+        ).json()
+
+        # Non-ALIVE returns 409
+        r_conflict = client.post("/api/test-chat", json={"account_id": acc["id"]})
+        assert r_conflict.status_code == 409
+        assert r_conflict.headers.get("cache-control") == "no-store"
+
+        # Probe -> ALIVE -> create Test Chat -> send -> history -> delete
+        assert client.post(f"/api/accounts/{acc['id']}/probe").json()["status"] == "ALIVE"
+
+        c_res = client.post("/api/test-chat", json={"account_id": acc["id"]})
+        assert c_res.status_code == 201
+        assert c_res.headers.get("cache-control") == "no-store"
+        chat_id = c_res.json()["chat_id"]
+
+        s_res = client.post(
+            f"/api/test-chat/{chat_id}/messages",
+            json={"text": "ping?", "instructions": "Reply short"},
+        )
+        assert s_res.status_code == 202
+        assert s_res.headers.get("cache-control") == "no-store"
+        assert s_res.json()["status"] == "sent"
+        assert s_res.json()["instructions_applied"] is True
+
+        h_res = client.get(f"/api/test-chat/{chat_id}/history")
+        assert h_res.status_code == 200
+        assert h_res.headers.get("cache-control") == "no-store"
+        msgs = h_res.json()["messages"]
+        assert [m["text"] for m in msgs] == [
+            "ping?",
+            "reply:[Session Instructions]\nReply short\n[/Session Instructions]\n\nping?",
+        ]
+
+        # 422 validation error on /messages must not echo submitted content and must set no-store
+        bad_len = client.post(
+            f"/api/test-chat/{chat_id}/messages",
+            json={"text": "SECRET_OVERSIZED_" + ("x" * 8001)},
+        )
+        assert bad_len.status_code == 422
+        assert bad_len.headers.get("cache-control") == "no-store"
+        assert "SECRET_OVERSIZED" not in bad_len.text
+
+        # When remote delete fails temporarily, DELETE returns 202, GET /history is rejected (409), and system shows pending_cleanup=1
+        stub.delete_behavior = lambda *_a: (_ for _ in ()).throw(TransientGatewayError("503"))
+        d_pending = client.delete(f"/api/test-chat/{chat_id}")
+        assert d_pending.status_code == 202
+        assert d_pending.json()["pending_cleanup"] is True
+        h_closing = client.get(f"/api/test-chat/{chat_id}/history")
+        assert h_closing.status_code == 409
+        assert h_closing.headers.get("cache-control") == "no-store"
+        assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 1
+        assert client.delete(f"/api/accounts/{acc['id']}").status_code == 409
+
+        # When remote delete recovers, DELETE returns 200 and pending count returns to 0
+        stub.delete_behavior = None
+        d_ok = client.delete(f"/api/test-chat/{chat_id}")
+        assert d_ok.status_code == 200
+        assert d_ok.json()["deleted"] is True
+        assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 0

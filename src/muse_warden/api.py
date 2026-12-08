@@ -6,8 +6,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .alerts import AlertNotifier
@@ -25,11 +27,30 @@ from .models import (
     BulkImportResult,
     CookieUpdate,
     SystemStatusPublic,
+    TestChatCloseResponse,
+    TestChatCreateRequest,
+    TestChatCreateResponse,
+    TestChatHistoryResponse,
+    TestChatSendRequest,
+    TestChatSendResponse,
     WakeAllStatusPublic,
 )
-from .muse_client import CookieExpiredError, MuseClient, RateLimitError, TransientGatewayError
+from .muse_client import (
+    CookieExpiredError,
+    MuseClient,
+    RateLimitError,
+    SessionStartUnknownError,
+    TransientGatewayError,
+    VmSleepingError,
+)
 from .scheduler import ProbeScheduler
-from .service import AccountNotFoundError, MuseAccountService
+from .service import (
+    AccountNotFoundError,
+    MuseAccountService,
+    TestChatCleanupPendingError,
+    TestChatInvalidStateError,
+    TestChatNotFoundError,
+)
 from .sse import EventBroker
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -74,6 +95,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        service.startup_recover_test_chats()
         if enable_scheduler:
             scheduler.start()
         try:
@@ -92,6 +114,25 @@ def create_app(
     app.state.broker = broker
 
     app.add_middleware(AdminAuthMiddleware, settings=cfg, jwks_fetcher=jwks_fetcher)
+
+    @app.middleware("http")
+    async def _test_chat_no_store_headers(request: Request, call_next):
+        resp = await call_next(request)
+        if request.url.path.startswith("/api/test-chat"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.exception_handler(RequestValidationError)
+    async def _sanitized_validation_handler(
+        request: Request, exc: RequestValidationError
+    ) -> Response:
+        if request.url.path.startswith("/api/test-chat"):
+            return JSONResponse(
+                {"detail": "Invalid test chat request."},
+                status_code=422,
+                headers={"Cache-Control": "no-store"},
+            )
+        return await request_validation_exception_handler(request, exc)
 
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -160,7 +201,10 @@ def create_app(
 
     @app.delete("/api/accounts/{account_id}")
     async def delete_account(account_id: str) -> dict[str, Any]:
-        deleted = await service.delete_account(account_id)
+        try:
+            deleted = await service.delete_account(account_id)
+        except TestChatCleanupPendingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Account not found")
         return {"deleted": True, "id": account_id}
@@ -195,6 +239,74 @@ def create_app(
     @app.post("/api/jobs/wake-all/cancel", response_model=WakeAllStatusPublic)
     async def cancel_wake_all() -> WakeAllStatusPublic:
         return await service.cancel_wake_all()
+
+    @app.post("/api/test-chat", response_model=TestChatCreateResponse, status_code=201)
+    async def create_test_chat(
+        payload: TestChatCreateRequest, response: Response
+    ) -> TestChatCreateResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.create_test_chat(payload.account_id)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+        except TestChatInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/test-chat/{chat_id}/messages",
+        response_model=TestChatSendResponse,
+        status_code=202,
+    )
+    async def send_test_chat_message(
+        chat_id: str, payload: TestChatSendRequest, response: Response
+    ) -> TestChatSendResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.send_test_chat_message(
+                chat_id, payload.text, instructions=payload.instructions
+            )
+        except (AccountNotFoundError, TestChatNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Test chat or account not found") from exc
+        except TestChatInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail="Muse rate limited; try again shortly") from exc
+        except (VmSleepingError, TransientGatewayError, SessionStartUnknownError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+    @app.get("/api/test-chat/{chat_id}/history", response_model=TestChatHistoryResponse)
+    async def get_test_chat_history(
+        chat_id: str,
+        response: Response,
+        limit: int = Query(default=40, ge=1, le=200),
+    ) -> TestChatHistoryResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.get_test_chat_history(chat_id, limit=limit)
+        except (AccountNotFoundError, TestChatNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Test chat or account not found") from exc
+        except TestChatInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail="Muse rate limited; try again shortly") from exc
+        except (VmSleepingError, TransientGatewayError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+    @app.delete("/api/test-chat/{chat_id}", response_model=TestChatCloseResponse)
+    async def close_test_chat(
+        chat_id: str,
+        force: bool = Query(default=False),
+    ) -> JSONResponse:
+        res = await service.close_test_chat(chat_id, force_dismiss_unknown=force)
+        return JSONResponse(
+            content=res.model_dump(),
+            status_code=200 if res.deleted else 202,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/stream")
     async def stream(request: Request) -> StreamingResponse:

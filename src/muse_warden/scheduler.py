@@ -21,6 +21,8 @@ class ProbeScheduler:
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._alert_task: asyncio.Task[None] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._last_cleanup_sweep: float = 0.0
         self._in_flight: dict[str, asyncio.Task[None]] = {}
 
     def start(self) -> None:
@@ -44,6 +46,12 @@ class ProbeScheduler:
                 await self._alert_task
             except BaseException:
                 pass
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except BaseException:
+                pass
         if self._in_flight:
             await asyncio.gather(*self._in_flight.values(), return_exceptions=True)
         self._in_flight.clear()
@@ -53,6 +61,12 @@ class ProbeScheduler:
             await self.service.process_pending_alerts()
         except Exception:
             logger.exception("Unhandled error retrying pending alerts")
+
+    async def _run_test_chat_cleanup(self) -> None:
+        try:
+            await self.service.sweep_test_chat_sessions()
+        except Exception:
+            logger.exception("Unhandled error sweeping test chat sessions")
 
     async def _run_one(self, account_id: str, permit_id: int | None = None) -> None:
         try:
@@ -74,6 +88,13 @@ class ProbeScheduler:
                 self._run_pending_alerts(), name="muse-warden-alert-retry"
             )
         now = time.time()
+        if now - self._last_cleanup_sweep >= 5.0 and (
+            self._cleanup_task is None or self._cleanup_task.done()
+        ):
+            self._last_cleanup_sweep = now
+            self._cleanup_task = asyncio.create_task(
+                self._run_test_chat_cleanup(), name="muse-warden-test-chat-cleanup"
+            )
         due = self.service.db.list_due_accounts(now)
         if not due:
             return 0

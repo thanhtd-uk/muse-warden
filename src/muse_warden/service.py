@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
+
+from muse_cli.bridge import to_messages as muse_to_messages
 
 from .alerts import AlertNotifier
 from .config import Settings
@@ -31,15 +35,25 @@ from .models import (
     ChatReply,
     CircuitState,
     SystemStatusPublic,
+    TestChatCloseResponse,
+    TestChatCreateResponse,
+    TestChatHistoryResponse,
+    TestChatMessagePublic,
+    TestChatSendResponse,
+    TestChatState,
     WakeAllStatusPublic,
 )
 from .muse_client import (
     BearerRejectedError,
     CookieExpiredError,
     GatewayTimeoutError,
+    GatewayUpgradeAuthError,
     GatewayWakeNeededError,
     MuseClient,
     RateLimitError,
+    SendDeliveryUnknownError,
+    SessionNotFoundError,
+    SessionStartUnknownError,
     TransientGatewayError,
     VmSleepingError,
 )
@@ -52,6 +66,26 @@ TOKEN_CACHE_TTL_SEC = 15 * 60
 
 class AccountNotFoundError(KeyError):
     pass
+
+
+class TestChatNotFoundError(KeyError):
+    pass
+
+
+class TestChatInvalidStateError(ValueError):
+    pass
+
+
+class TestChatCleanupPendingError(RuntimeError):
+    pass
+
+
+@dataclass
+class _VolatilePromptState:
+    original_text: str
+    wrapped_text: str
+    bound_seq: int | None = None
+    bound_message_id: str | None = None
 
 
 class MuseAccountService:
@@ -88,6 +122,9 @@ class MuseAccountService:
             cooldown_sec=settings.warden_cb_cooldown_sec,
         )
         self._runtimes: dict[str, AccountRuntime] = {}
+        self._test_chat_prompts: dict[str, _VolatilePromptState] = {}
+        self._test_chat_first_sent: set[str] = set()
+        self._active_test_chat_tasks: set[asyncio.Task[Any]] = set()
         self._wake_all_task: asyncio.Task[None] | None = None
         self._wake_all_cancel = asyncio.Event()
         self._wake_all_state = WakeAllStatusPublic(
@@ -117,6 +154,13 @@ class MuseAccountService:
                 await self._wake_all_task
             except BaseException:
                 pass
+        active_tc = [t for t in self._active_test_chat_tasks if not t.done()]
+        if active_tc:
+            _, pending_tc = await asyncio.wait(active_tc, timeout=3.0)
+            for t in pending_tc:
+                t.cancel()
+            if pending_tc:
+                await asyncio.gather(*pending_tc, return_exceptions=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
 
     async def _run_io(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -182,6 +226,7 @@ class MuseAccountService:
             counts=counts,
             total_accounts=sum(counts.values()),
             wake_all=self._wake_all_state.model_copy(),
+            test_chat_pending_cleanup=self.db.count_pending_test_chat_cleanups(),
         )
 
     async def _broadcast_account(self, row: dict[str, Any]) -> None:
@@ -371,11 +416,41 @@ class MuseAccountService:
                 new_status=new_status,
                 detail=f"cookie_fp={parsed.fingerprint} live_check={not skip_live_check}",
             )
+            self.db.reset_test_chat_cleanups_for_account(account_id, now)
         await self._broadcast_account(updated)
         return self._to_public(updated)
 
     async def delete_account(self, account_id: str) -> bool:
         async with self._runtime(account_id).lock:
+            existing = self.db.get_account(account_id)
+            if not existing:
+                return False
+            pending_chats = self.db.list_test_chat_sessions_for_account(account_id)
+            for sess in pending_chats:
+                cid = sess["chat_id"]
+                if sess["state"] == TestChatState.NEW.value:
+                    self.db.delete_test_chat_session(
+                        cid, expected_states=(TestChatState.NEW.value,)
+                    )
+                    self._clear_test_chat_ram(cid)
+                elif sess["state"] in (TestChatState.ACTIVE.value, TestChatState.CLOSING.value) and sess.get("muse_session_id"):
+                    self.db.update_test_chat_session(
+                        cid,
+                        {"state": TestChatState.CLOSING.value, "next_cleanup_at": time.time()},
+                    )
+                    self._clear_test_chat_ram(cid)
+                    await self._attempt_remote_delete_locked(
+                        cid,
+                        existing,
+                        target_vm_id=sess["vm_id"],
+                        muse_session_id=sess["muse_session_id"],
+                        allow_wake=True,
+                    )
+            remaining = self.db.list_test_chat_sessions_for_account(account_id)
+            if remaining:
+                raise TestChatCleanupPendingError(
+                    f"Account `{account_id}` still has {len(remaining)} pending Test Chat cleanup(s) on muse.ai."
+                )
             deleted = self.db.delete_account(account_id)
         if deleted:
             self._runtimes.pop(account_id, None)
@@ -533,10 +608,12 @@ class MuseAccountService:
         cookies: str,
         force_refresh: bool = False,
         need_hatch: bool = True,
+        target_vm_id: str | None = None,
+        timeout: float | None = None,
     ) -> tuple[str, str | None, str | None, bool]:
         """Return (access_token, hatch_token, vm_id, used_cached_access_token)."""
         cached = None if force_refresh else self._load_cached_tokens(row)
-        vm_id = row.get("vm_id")
+        vm_id = target_vm_id if target_vm_id is not None else row.get("vm_id")
         access_token = cached.get("access_token") if cached else None
         hatch_token = cached.get("hatch_token") if cached else None
 
@@ -547,21 +624,37 @@ class MuseAccountService:
         used_cached_access_token = bool(access_token)
         updated_cache = False
         if not access_token:
-            access_token = await self._run_io(self.client.fetch_access_token, cookies)
+            if timeout is not None:
+                access_token = await self._run_io(
+                    self.client.fetch_access_token, cookies, timeout
+                )
+            else:
+                access_token = await self._run_io(self.client.fetch_access_token, cookies)
             used_cached_access_token = False
             updated_cache = True
 
         if not vm_id:
-            info = await self._run_io(self.client.fetch_session_info, cookies)
+            if timeout is not None:
+                info = await self._run_io(
+                    self.client.fetch_session_info, cookies, timeout
+                )
+            else:
+                info = await self._run_io(self.client.fetch_session_info, cookies)
             vm_id = info["vm_id"]
-            self.db.update_account(row["id"], {"vm_id": vm_id})
+            if target_vm_id is None:
+                self.db.update_account(row["id"], {"vm_id": vm_id})
             updated_cache = True
 
         if need_hatch and not hatch_token:
             try:
-                hatch_token = await self._run_io(
-                    self.client.fetch_hatch_token, cookies, access_token, vm_id
-                )
+                if timeout is not None:
+                    hatch_token = await self._run_io(
+                        self.client.fetch_hatch_token, cookies, access_token, vm_id, timeout
+                    )
+                else:
+                    hatch_token = await self._run_io(
+                        self.client.fetch_hatch_token, cookies, access_token, vm_id
+                    )
             except BearerRejectedError as exc:
                 if not used_cached_access_token:
                     raise TransientGatewayError(
@@ -569,19 +662,29 @@ class MuseAccountService:
                     ) from exc
                 # Cached Bearer access_token may have been revoked early: verify real cookie once
                 self.db.update_account(row["id"], {"cached_tokens_enc": None})
-                access_token = await self._run_io(self.client.fetch_access_token, cookies)
+                if timeout is not None:
+                    access_token = await self._run_io(
+                        self.client.fetch_access_token, cookies, timeout
+                    )
+                else:
+                    access_token = await self._run_io(self.client.fetch_access_token, cookies)
                 used_cached_access_token = False
                 try:
-                    hatch_token = await self._run_io(
-                        self.client.fetch_hatch_token, cookies, access_token, vm_id
-                    )
+                    if timeout is not None:
+                        hatch_token = await self._run_io(
+                            self.client.fetch_hatch_token, cookies, access_token, vm_id, timeout
+                        )
+                    else:
+                        hatch_token = await self._run_io(
+                            self.client.fetch_hatch_token, cookies, access_token, vm_id
+                        )
                 except BearerRejectedError as retry_exc:
                     raise TransientGatewayError(
                         f"hatch/token rejected refreshed Bearer token: {retry_exc}"
                     ) from retry_exc
             updated_cache = True
 
-        if updated_cache:
+        if updated_cache and (target_vm_id is None or target_vm_id == row.get("vm_id")):
             enc = self.secret_box.encrypt_json(
                 {
                     "access_token": access_token,
@@ -602,10 +705,18 @@ class MuseAccountService:
         access_token: str,
         used_cached_access_token: bool,
         retry_count: int = 0,
+        timeout: float | None = None,
     ) -> str:
         """Call wake_vm, refreshing a stale cached Bearer token once before blaming cookie."""
         try:
-            await self._run_io(self.client.wake_vm, cookies, access_token, vm_id, retry_count)
+            if timeout is not None:
+                await self._run_io(
+                    self.client.wake_vm, cookies, access_token, vm_id, retry_count, timeout
+                )
+            else:
+                await self._run_io(
+                    self.client.wake_vm, cookies, access_token, vm_id, retry_count
+                )
             return access_token
         except BearerRejectedError as exc:
             if not used_cached_access_token:
@@ -613,7 +724,12 @@ class MuseAccountService:
                     f"wake_vm rejected freshly issued Bearer token: {exc}"
                 ) from exc
             self.db.update_account(account_id, {"cached_tokens_enc": None})
-            fresh_token = await self._run_io(self.client.fetch_access_token, cookies)
+            if timeout is not None:
+                fresh_token = await self._run_io(
+                    self.client.fetch_access_token, cookies, timeout
+                )
+            else:
+                fresh_token = await self._run_io(self.client.fetch_access_token, cookies)
             enc = self.secret_box.encrypt_json(
                 {
                     "access_token": fresh_token,
@@ -624,7 +740,14 @@ class MuseAccountService:
             )
             self.db.update_account(account_id, {"cached_tokens_enc": enc})
             try:
-                await self._run_io(self.client.wake_vm, cookies, fresh_token, vm_id, retry_count)
+                if timeout is not None:
+                    await self._run_io(
+                        self.client.wake_vm, cookies, fresh_token, vm_id, retry_count, timeout
+                    )
+                else:
+                    await self._run_io(
+                        self.client.wake_vm, cookies, fresh_token, vm_id, retry_count
+                    )
             except BearerRejectedError as retry_exc:
                 raise TransientGatewayError(
                     f"wake_vm rejected refreshed Bearer token: {retry_exc}"
@@ -1469,3 +1592,898 @@ class MuseAccountService:
                     access_token,
                     hatch_token,
                 )
+
+    # -- Ephemeral Test Chat --------------------------------------------------
+
+    def _clear_test_chat_ram(self, chat_id: str) -> None:
+        self._test_chat_prompts.pop(chat_id, None)
+        self._test_chat_first_sent.discard(chat_id)
+
+    async def _run_shielded_test_chat(self, coro: Awaitable[Any]) -> Any:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._active_test_chat_tasks.add(task)
+        task.add_done_callback(self._active_test_chat_tasks.discard)
+        return await asyncio.shield(task)
+
+    def startup_recover_test_chats(self) -> dict[str, int]:
+        return self.db.recover_test_chat_sessions_on_startup(time.time())
+
+    def _nudge_account_on_confirmed_cookie_expiry(self, account_id: str) -> None:
+        latest = self.db.get_account(account_id)
+        if not latest:
+            return
+        fields: dict[str, Any] = {"cached_tokens_enc": None}
+        if (
+            latest["enabled"]
+            and latest["status"] != AccountStatus.COOKIE_EXPIRED.value
+        ):
+            fields["next_check_at"] = time.time()
+        self.db.update_account(account_id, fields)
+
+    async def _execute_with_bounded_wake(
+        self,
+        *,
+        account_id: str,
+        row: dict[str, Any],
+        cookies: str,
+        vm_id: str,
+        deadline: float,
+        wake_cap_sec: float,
+        allow_wake: bool,
+        op_cap_sec: float,
+        op_fn: Callable[[str, str, float], Awaitable[Any]],
+    ) -> tuple[Any, bool, int | None]:
+        """Run an upstream Muse call with typed upgrade-auth retry and bounded auto-wake."""
+
+        def _budget(cap: float) -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                raise GatewayTimeoutError("Test chat operation budget exhausted")
+            return min(cap, rem)
+
+        access_token, hatch_token, resolved_vm, used_cached = await self._resolve_tokens(
+            row,
+            cookies,
+            force_refresh=False,
+            need_hatch=True,
+            target_vm_id=vm_id,
+            timeout=_budget(10.0),
+        )
+        assert resolved_vm is not None and hatch_token is not None
+
+        try:
+            res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+            return res, False, None
+        except GatewayUpgradeAuthError:
+            self.db.update_account(account_id, {"cached_tokens_enc": None})
+            access_token, hatch_token, _, used_cached = await self._resolve_tokens(
+                row,
+                cookies,
+                force_refresh=True,
+                need_hatch=True,
+                target_vm_id=vm_id,
+                timeout=_budget(10.0),
+            )
+            assert hatch_token is not None
+            res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+            return res, False, None
+        except (VmSleepingError, GatewayWakeNeededError):
+            if not allow_wake:
+                raise
+
+        # Bounded progressive auto-wake inside the same monotonic deadline
+        wake_start = time.monotonic()
+        wake_deadline = min(deadline, wake_start + wake_cap_sec)
+        if wake_deadline - time.monotonic() < 1.0:
+            raise GatewayWakeNeededError("Not enough remaining budget to wake VM")
+
+        access_token = await self._wake_vm_safe(
+            account_id,
+            cookies,
+            vm_id,
+            access_token,
+            used_cached,
+            retry_count=0,
+            timeout=_budget(10.0),
+        )
+        wake_steps = (3.0, 4.0, 6.0, 7.0)
+        for wake_round, step in enumerate(wake_steps):
+            rem_wake = wake_deadline - time.monotonic()
+            if rem_wake <= 0.2:
+                break
+            await asyncio.sleep(min(step, rem_wake))
+            access_token, hatch_token, _, _ = await self._resolve_tokens(
+                row,
+                cookies,
+                force_refresh=(wake_round == 0),
+                need_hatch=True,
+                target_vm_id=vm_id,
+                timeout=_budget(10.0),
+            )
+            assert hatch_token is not None
+            try:
+                res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+                wake_ms = int((time.monotonic() - wake_start) * 1000)
+                return res, True, wake_ms
+            except (VmSleepingError, GatewayWakeNeededError):
+                if wake_round == len(wake_steps) - 1 or time.monotonic() >= wake_deadline:
+                    raise
+        raise GatewayWakeNeededError("VM stayed sleeping within Test Chat wake budget")
+
+    async def create_test_chat(self, account_id: str) -> TestChatCreateResponse:
+        row = self.db.get_account(account_id)
+        if not row:
+            raise AccountNotFoundError(account_id)
+        if not row["enabled"] or row["status"] != AccountStatus.ALIVE.value:
+            raise TestChatInvalidStateError(
+                f"Account `{account_id}` must be ALIVE to start Test Chat (current: {row['status']})."
+            )
+        vm_id = (row.get("vm_id") or "").strip()
+        if not vm_id:
+            raise TestChatInvalidStateError(f"Account `{account_id}` has no VM ID yet.")
+
+        now = time.time()
+        expires_at = now + self.settings.warden_test_chat_idle_ttl_sec
+        chat_id = f"tc-{secrets.token_hex(12)}"
+        created = self.db.create_test_chat_session(
+            {
+                "chat_id": chat_id,
+                "account_id": account_id,
+                "vm_id": vm_id,
+                "muse_session_id": None,
+                "state": TestChatState.NEW.value,
+                "last_activity_at": now,
+                "expires_at": expires_at,
+                "created_at": now,
+            }
+        )
+        return TestChatCreateResponse(
+            chat_id=created["chat_id"],
+            account_id=created["account_id"],
+            vm_id=created["vm_id"],
+            state=TestChatState(created["state"]),
+            expires_at=created["expires_at"],
+        )
+
+    async def send_test_chat_message(
+        self,
+        chat_id: str,
+        text: str,
+        instructions: str | None = None,
+    ) -> TestChatSendResponse:
+        return await self._run_shielded_test_chat(
+            self._send_test_chat_message_impl(chat_id, text, instructions)
+        )
+
+    async def _send_test_chat_message_impl(
+        self,
+        chat_id: str,
+        text: str,
+        instructions: str | None = None,
+    ) -> TestChatSendResponse:
+        pre = self.db.get_test_chat_session(chat_id)
+        if not pre:
+            raise TestChatNotFoundError(chat_id)
+        account_id = pre["account_id"]
+
+        async with self.limiter.interactive_slot():
+            async with self._runtime(account_id).lock:
+                sess = self.db.get_test_chat_session(chat_id)
+                if not sess:
+                    raise TestChatNotFoundError(chat_id)
+                if sess["state"] not in (TestChatState.NEW.value, TestChatState.ACTIVE.value):
+                    raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+
+                now = time.time()
+                if sess["expires_at"] <= now:
+                    if sess["state"] == TestChatState.NEW.value:
+                        self.db.delete_test_chat_session(
+                            chat_id, expected_states=(TestChatState.NEW.value,)
+                        )
+                    else:
+                        self.db.update_test_chat_session(
+                            chat_id,
+                            {"state": TestChatState.CLOSING.value, "next_cleanup_at": now},
+                            expected_states=(TestChatState.ACTIVE.value,),
+                        )
+                        await self.broker.publish(
+                            "system_updated", self.get_system_status().model_dump()
+                        )
+                    self._clear_test_chat_ram(chat_id)
+                    raise TestChatInvalidStateError("Test chat session expired.")
+
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    raise AccountNotFoundError(account_id)
+                if not acc["enabled"] or acc["status"] != AccountStatus.ALIVE.value:
+                    raise TestChatInvalidStateError(
+                        f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
+                    )
+
+                vm_id = sess["vm_id"]
+                cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                deadline = time.monotonic() + self.settings.warden_test_chat_send_budget_sec
+                woke_vm = False
+                wake_ms: int | None = None
+
+                # Lazy remote side-chat creation on first send
+                if sess["state"] == TestChatState.NEW.value:
+                    cas = self.db.update_test_chat_session(
+                        chat_id,
+                        {"state": TestChatState.STARTING.value},
+                        expected_states=(TestChatState.NEW.value,),
+                    )
+                    if cas is None:
+                        raise TestChatInvalidStateError("Test chat state changed concurrently.")
+
+                    try:
+                        sid, woke_vm, wake_ms = await self._execute_with_bounded_wake(
+                            account_id=account_id,
+                            row=acc,
+                            cookies=cookies,
+                            vm_id=vm_id,
+                            deadline=deadline,
+                            wake_cap_sec=20.0,
+                            allow_wake=True,
+                            op_cap_sec=15.0,
+                            op_fn=lambda at, ht, to: self._run_io(
+                                self.client.start_test_session_sync,
+                                cookies,
+                                vm_id,
+                                at,
+                                ht,
+                                "[warden-test]",
+                                to,
+                                lambda created_sid: self.db.update_test_chat_session(
+                                    chat_id, {"muse_session_id": created_sid}
+                                ),
+                            ),
+                        )
+                    except SessionStartUnknownError:
+                        latest = self.db.get_test_chat_session(chat_id)
+                        if latest and latest.get("muse_session_id") is None:
+                            self.db.update_test_chat_session(
+                                chat_id,
+                                {
+                                    "state": TestChatState.START_UNKNOWN.value,
+                                    "last_error_code": "START_UNKNOWN",
+                                    "next_cleanup_at": None,
+                                },
+                            )
+                            await self.broker.publish(
+                                "system_updated", self.get_system_status().model_dump()
+                            )
+                        raise
+                    except CookieExpiredError:
+                        self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                        latest = self.db.get_test_chat_session(chat_id)
+                        if latest and latest["state"] == TestChatState.CLOSING_STARTING.value:
+                            self.db.delete_test_chat_session(chat_id)
+                            await self.broker.publish(
+                                "system_updated", self.get_system_status().model_dump()
+                            )
+                        elif latest and latest["state"] == TestChatState.STARTING.value:
+                            self.db.update_test_chat_session(
+                                chat_id,
+                                {"state": TestChatState.NEW.value},
+                                expected_states=(TestChatState.STARTING.value,),
+                            )
+                        raise
+                    except RateLimitError as rl_exc:
+                        await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+                        latest = self.db.get_test_chat_session(chat_id)
+                        if latest and latest["state"] == TestChatState.CLOSING_STARTING.value:
+                            self.db.delete_test_chat_session(chat_id)
+                            await self.broker.publish(
+                                "system_updated", self.get_system_status().model_dump()
+                            )
+                        elif latest and latest["state"] == TestChatState.STARTING.value:
+                            self.db.update_test_chat_session(
+                                chat_id,
+                                {"state": TestChatState.NEW.value},
+                                expected_states=(TestChatState.STARTING.value,),
+                            )
+                        raise
+                    except Exception:
+                        latest = self.db.get_test_chat_session(chat_id)
+                        if latest and latest["state"] == TestChatState.CLOSING_STARTING.value:
+                            self.db.delete_test_chat_session(chat_id)
+                            await self.broker.publish(
+                                "system_updated", self.get_system_status().model_dump()
+                            )
+                        elif latest and latest["state"] == TestChatState.STARTING.value:
+                            self.db.update_test_chat_session(
+                                chat_id,
+                                {"state": TestChatState.NEW.value},
+                                expected_states=(TestChatState.STARTING.value,),
+                            )
+                        raise
+
+                    # Persist returned muse_session_id immediately before anything else
+                    self.db.update_test_chat_session(chat_id, {"muse_session_id": sid})
+                    latest = self.db.get_test_chat_session(chat_id)
+                    if latest and latest["state"] == TestChatState.CLOSING_STARTING.value:
+                        self.db.update_test_chat_session(
+                            chat_id,
+                            {"state": TestChatState.CLOSING.value, "next_cleanup_at": time.time()},
+                        )
+                        await self._attempt_remote_delete_locked(
+                            chat_id,
+                            acc,
+                            target_vm_id=vm_id,
+                            muse_session_id=sid,
+                            allow_wake=False,
+                        )
+                        await self.broker.publish(
+                            "system_updated", self.get_system_status().model_dump()
+                        )
+                        raise TestChatInvalidStateError("Test chat was closed.")
+
+                    sess = self.db.update_test_chat_session(
+                        chat_id,
+                        {"state": TestChatState.ACTIVE.value},
+                        expected_states=(TestChatState.STARTING.value,),
+                    )
+                    if sess is None:
+                        raise TestChatInvalidStateError("Test chat closed during start.")
+
+                muse_session_id = (sess.get("muse_session_id") or "").strip()
+                if not muse_session_id:
+                    raise TestChatInvalidStateError("Missing remote Muse session_id.")
+
+                # Optional volatile System Prompt wrapper ONLY on first send
+                outbound_text = text
+                if chat_id not in self._test_chat_first_sent:
+                    instr = (instructions or "").strip()
+                    if instr:
+                        wrapped = f"[Session Instructions]\n{instr}\n[/Session Instructions]\n\n{text}"
+                        self._test_chat_prompts[chat_id] = _VolatilePromptState(
+                            original_text=text,
+                            wrapped_text=wrapped,
+                        )
+                        outbound_text = wrapped
+
+                try:
+                    _, send_woke, send_wake_ms = await self._execute_with_bounded_wake(
+                        account_id=account_id,
+                        row=acc,
+                        cookies=cookies,
+                        vm_id=vm_id,
+                        deadline=deadline,
+                        wake_cap_sec=20.0,
+                        allow_wake=not woke_vm,
+                        op_cap_sec=25.0,
+                        op_fn=lambda at, ht, to: self._run_io(
+                            self.client.send_test_message_sync,
+                            cookies,
+                            vm_id,
+                            acc["node_id"],
+                            at,
+                            ht,
+                            muse_session_id,
+                            outbound_text,
+                            to,
+                        ),
+                    )
+                    if send_woke:
+                        woke_vm = True
+                        wake_ms = send_wake_ms
+                except SendDeliveryUnknownError:
+                    self._test_chat_first_sent.add(chat_id)
+                    done_now = time.time()
+                    new_exp = done_now + self.settings.warden_test_chat_idle_ttl_sec
+                    self.db.update_test_chat_session(
+                        chat_id,
+                        {"last_activity_at": done_now, "expires_at": new_exp},
+                    )
+                    return TestChatSendResponse(
+                        chat_id=chat_id,
+                        muse_session_id=muse_session_id,
+                        status="delivery_unknown",
+                        woke_vm=woke_vm,
+                        wake_ms=wake_ms,
+                        instructions_applied=(chat_id in self._test_chat_prompts),
+                        expires_at=new_exp,
+                        detail="Send outcome unknown; refresh history before retrying.",
+                    )
+                except SessionNotFoundError as exc:
+                    self.db.delete_test_chat_session(chat_id)
+                    self._clear_test_chat_ram(chat_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    raise TestChatNotFoundError(str(exc)) from exc
+                except CookieExpiredError:
+                    self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                    raise
+                except RateLimitError as rl_exc:
+                    await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+                    raise
+
+                self._test_chat_first_sent.add(chat_id)
+                done_now = time.time()
+                new_exp = done_now + self.settings.warden_test_chat_idle_ttl_sec
+                self.db.update_test_chat_session(
+                    chat_id,
+                    {"last_activity_at": done_now, "expires_at": new_exp},
+                )
+                return TestChatSendResponse(
+                    chat_id=chat_id,
+                    muse_session_id=muse_session_id,
+                    status="sent",
+                    woke_vm=woke_vm,
+                    wake_ms=wake_ms,
+                    instructions_applied=(chat_id in self._test_chat_prompts),
+                    expires_at=new_exp,
+                )
+
+    @staticmethod
+    def _project_test_chat_messages(
+        raw_events: list[dict[str, Any]],
+        prompt_state: _VolatilePromptState | None,
+    ) -> list[TestChatMessagePublic]:
+        raw_by_seq: dict[int, dict[str, Any]] = {}
+        for ev in raw_events:
+            seq = ev.get("seq")
+            if isinstance(seq, int):
+                raw_by_seq[seq] = ev
+
+        projected = muse_to_messages(raw_events)
+        out: list[TestChatMessagePublic] = []
+        for m in projected:
+            role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            seq = m.get("seq")
+            text = m.get("text") or ""
+            badges: list[str] = []
+            for f in m.get("files") or []:
+                kind = str(f.get("kind") or "file").capitalize()
+                label = str(f.get("label") or os.path.basename(str(f.get("path") or "")) or "artifact")
+                badges.append(f"{kind} generated · preview unavailable in Test Chat ({label})")
+            card = m.get("card")
+            if isinstance(card, dict) and card.get("title"):
+                status = f" · {card['status']}" if card.get("status") else ""
+                badges.append(f"{card['title']}{status}")
+
+            if prompt_state is not None and role == "user":
+                matched = False
+                if prompt_state.bound_seq is not None:
+                    matched = seq == prompt_state.bound_seq
+                else:
+                    ev = raw_by_seq.get(seq) if isinstance(seq, int) else None
+                    payload = (ev.get("payload") or {}) if isinstance(ev, dict) else {}
+                    raw_text = str(
+                        payload.get("display_text") or payload.get("content") or ""
+                    ).strip()
+                    if raw_text == prompt_state.wrapped_text.strip():
+                        prompt_state.bound_seq = seq
+                        prompt_state.bound_message_id = m.get("id")
+                        matched = True
+                if matched:
+                    text = prompt_state.original_text
+
+            if not text and not badges:
+                continue
+
+            out.append(
+                TestChatMessagePublic(
+                    seq=seq,
+                    id=m.get("id"),
+                    role=role,
+                    text=text,
+                    at_ms=m.get("at_ms"),
+                    final=bool(m.get("final", True)),
+                    media_badges=badges,
+                )
+            )
+        return out
+
+    async def get_test_chat_history(
+        self, chat_id: str, limit: int = 40
+    ) -> TestChatHistoryResponse:
+        pre = self.db.get_test_chat_session(chat_id)
+        if not pre:
+            raise TestChatNotFoundError(chat_id)
+        if pre["state"] in (
+            TestChatState.CLOSING.value,
+            TestChatState.CLOSING_STARTING.value,
+            TestChatState.START_UNKNOWN.value,
+        ):
+            raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+        if pre["expires_at"] <= time.time():
+            raise TestChatInvalidStateError("Test chat session expired.")
+
+        account_id = pre["account_id"]
+        acc_pre = self.db.get_account(account_id)
+        if not acc_pre:
+            raise AccountNotFoundError(account_id)
+
+        if pre["state"] == TestChatState.NEW.value or not pre.get("muse_session_id"):
+            return TestChatHistoryResponse(
+                chat_id=chat_id,
+                account_id=account_id,
+                account_status=AccountStatus(acc_pre["status"]),
+                state=TestChatState(pre["state"]),
+                muse_session_id=pre.get("muse_session_id"),
+                instructions_applied=(chat_id in self._test_chat_prompts),
+                pending_cleanup=False,
+                expires_at=pre["expires_at"],
+                messages=[],
+            )
+
+        async with self.limiter.interactive_slot():
+            async with self._runtime(account_id).lock:
+                sess = self.db.get_test_chat_session(chat_id)
+                if not sess:
+                    raise TestChatNotFoundError(chat_id)
+                if sess["state"] != TestChatState.ACTIVE.value:
+                    raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+                if sess["expires_at"] <= time.time():
+                    raise TestChatInvalidStateError("Test chat session expired.")
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    raise AccountNotFoundError(account_id)
+                muse_session_id = (sess.get("muse_session_id") or "").strip()
+                if not muse_session_id:
+                    raise TestChatInvalidStateError("Missing remote Muse session_id.")
+
+                cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                vm_id = sess["vm_id"]
+                deadline = time.monotonic() + min(25.0, self.settings.warden_gateway_timeout_sec + 5.0)
+                try:
+                    raw_events, _, _ = await self._execute_with_bounded_wake(
+                        account_id=account_id,
+                        row=acc,
+                        cookies=cookies,
+                        vm_id=vm_id,
+                        deadline=deadline,
+                        wake_cap_sec=0.0,
+                        allow_wake=False,
+                        op_cap_sec=self.settings.warden_gateway_timeout_sec,
+                        op_fn=lambda at, ht, to: self._run_io(
+                            self.client.fetch_test_history_sync,
+                            cookies,
+                            vm_id,
+                            at,
+                            ht,
+                            muse_session_id,
+                            limit,
+                            to,
+                        ),
+                    )
+                except SessionNotFoundError as exc:
+                    self.db.delete_test_chat_session(chat_id)
+                    self._clear_test_chat_ram(chat_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    raise TestChatNotFoundError(str(exc)) from exc
+                except CookieExpiredError:
+                    self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                    raise
+                except RateLimitError as rl_exc:
+                    await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+                    raise
+
+                # Recheck state & expiry after upstream fetch before exposing transcript
+                post_sess = self.db.get_test_chat_session(chat_id)
+                if not post_sess:
+                    raise TestChatNotFoundError(chat_id)
+                if post_sess["state"] != TestChatState.ACTIVE.value or post_sess["expires_at"] <= time.time():
+                    raise TestChatInvalidStateError("Test chat closed or expired.")
+
+                msgs = self._project_test_chat_messages(
+                    raw_events, self._test_chat_prompts.get(chat_id)
+                )
+                return TestChatHistoryResponse(
+                    chat_id=chat_id,
+                    account_id=account_id,
+                    account_status=AccountStatus(acc["status"]),
+                    state=TestChatState(post_sess["state"]),
+                    muse_session_id=muse_session_id,
+                    instructions_applied=(chat_id in self._test_chat_prompts),
+                    pending_cleanup=False,
+                    expires_at=post_sess["expires_at"],
+                    messages=msgs,
+                )
+
+    async def _attempt_remote_delete_locked(
+        self,
+        chat_id: str,
+        acc: dict[str, Any],
+        *,
+        target_vm_id: str,
+        muse_session_id: str,
+        allow_wake: bool,
+    ) -> tuple[bool, str | None]:
+        """Caller MUST hold AccountRuntime.lock and a limiter slot."""
+        cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+        deadline = time.monotonic() + (22.0 if allow_wake else 12.0)
+        try:
+            await self._execute_with_bounded_wake(
+                account_id=acc["id"],
+                row=acc,
+                cookies=cookies,
+                vm_id=target_vm_id,
+                deadline=deadline,
+                wake_cap_sec=12.0,
+                allow_wake=allow_wake,
+                op_cap_sec=12.0,
+                op_fn=lambda at, ht, to: self._run_io(
+                    self.client.delete_test_session_sync,
+                    cookies,
+                    target_vm_id,
+                    at,
+                    ht,
+                    muse_session_id,
+                    to,
+                ),
+            )
+            self.db.delete_test_chat_session(chat_id)
+            return True, None
+        except CookieExpiredError:
+            self._nudge_account_on_confirmed_cookie_expiry(acc["id"])
+            sess = self.db.get_test_chat_session(chat_id)
+            attempts = int((sess or {}).get("cleanup_attempts") or 0) + 1
+            self.db.update_test_chat_session(
+                chat_id,
+                {
+                    "state": TestChatState.CLOSING.value,
+                    "cleanup_attempts": attempts,
+                    "last_error_code": "COOKIE_EXPIRED",
+                    "next_cleanup_at": time.time() + 300.0,
+                },
+            )
+            return False, "COOKIE_EXPIRED"
+        except RateLimitError as rl_exc:
+            await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+            sess = self.db.get_test_chat_session(chat_id)
+            attempts = int((sess or {}).get("cleanup_attempts") or 0) + 1
+            delay = full_jitter_backoff(
+                attempts, base=15.0, cap=600.0, retry_after=rl_exc.retry_after_sec
+            )
+            self.db.update_test_chat_session(
+                chat_id,
+                {
+                    "state": TestChatState.CLOSING.value,
+                    "cleanup_attempts": attempts,
+                    "last_error_code": "RATE_LIMITED",
+                    "next_cleanup_at": time.time() + delay,
+                },
+            )
+            return False, "RATE_LIMITED"
+        except (VmSleepingError, GatewayWakeNeededError):
+            sess = self.db.get_test_chat_session(chat_id)
+            attempts = int((sess or {}).get("cleanup_attempts") or 0) + 1
+            delay = full_jitter_backoff(attempts, base=15.0, cap=600.0)
+            self.db.update_test_chat_session(
+                chat_id,
+                {
+                    "state": TestChatState.CLOSING.value,
+                    "cleanup_attempts": attempts,
+                    "last_error_code": "VM_SLEEPING",
+                    "next_cleanup_at": time.time() + delay,
+                },
+            )
+            return False, "VM_SLEEPING"
+        except TransientGatewayError:
+            sess = self.db.get_test_chat_session(chat_id)
+            attempts = int((sess or {}).get("cleanup_attempts") or 0) + 1
+            delay = full_jitter_backoff(attempts, base=15.0, cap=600.0)
+            self.db.update_test_chat_session(
+                chat_id,
+                {
+                    "state": TestChatState.CLOSING.value,
+                    "cleanup_attempts": attempts,
+                    "last_error_code": "TRANSIENT_ERROR",
+                    "next_cleanup_at": time.time() + delay,
+                },
+            )
+            return False, "TRANSIENT_ERROR"
+
+    async def close_test_chat(
+        self, chat_id: str, *, force_dismiss_unknown: bool = False
+    ) -> TestChatCloseResponse:
+        return await self._run_shielded_test_chat(
+            self._close_test_chat_impl(
+                chat_id, force_dismiss_unknown=force_dismiss_unknown
+            )
+        )
+
+    async def _close_test_chat_impl(
+        self, chat_id: str, *, force_dismiss_unknown: bool = False
+    ) -> TestChatCloseResponse:
+        self._clear_test_chat_ram(chat_id)
+        sess = self.db.get_test_chat_session(chat_id)
+        if not sess:
+            return TestChatCloseResponse(
+                chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+            )
+
+        state = sess["state"]
+        if state == TestChatState.NEW.value:
+            if self.db.delete_test_chat_session(
+                chat_id, expected_states=(TestChatState.NEW.value,)
+            ):
+                return TestChatCloseResponse(
+                    chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                )
+            sess = self.db.get_test_chat_session(chat_id)
+            if not sess:
+                return TestChatCloseResponse(
+                    chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                )
+            state = sess["state"]
+
+        if state == TestChatState.STARTING.value:
+            cas = self.db.update_test_chat_session(
+                chat_id,
+                {"state": TestChatState.CLOSING_STARTING.value},
+                expected_states=(TestChatState.STARTING.value,),
+            )
+            if cas is not None:
+                await self.broker.publish(
+                    "system_updated", self.get_system_status().model_dump()
+                )
+                return TestChatCloseResponse(
+                    chat_id=chat_id,
+                    deleted=False,
+                    state=TestChatState.CLOSING_STARTING.value,
+                    pending_cleanup=True,
+                )
+            sess = self.db.get_test_chat_session(chat_id)
+            if not sess:
+                return TestChatCloseResponse(
+                    chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                )
+            state = sess["state"]
+
+        if state == TestChatState.CLOSING_STARTING.value:
+            return TestChatCloseResponse(
+                chat_id=chat_id,
+                deleted=False,
+                state=TestChatState.CLOSING_STARTING.value,
+                pending_cleanup=True,
+            )
+
+        if state == TestChatState.START_UNKNOWN.value:
+            if force_dismiss_unknown:
+                self.db.delete_test_chat_session(chat_id)
+                await self.broker.publish(
+                    "system_updated", self.get_system_status().model_dump()
+                )
+                return TestChatCloseResponse(
+                    chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                )
+            return TestChatCloseResponse(
+                chat_id=chat_id,
+                deleted=False,
+                state=TestChatState.START_UNKNOWN.value,
+                pending_cleanup=True,
+                error_code="START_UNKNOWN",
+            )
+
+        # ACTIVE or CLOSING -> record durable close intent and attempt remote delete
+        self.db.update_test_chat_session(
+            chat_id,
+            {"state": TestChatState.CLOSING.value, "next_cleanup_at": time.time()},
+        )
+        account_id = sess["account_id"]
+        async with self.limiter.interactive_slot():
+            async with self._runtime(account_id).lock:
+                latest = self.db.get_test_chat_session(chat_id)
+                if not latest:
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    return TestChatCloseResponse(
+                        chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                    )
+                muse_session_id = (latest.get("muse_session_id") or "").strip()
+                if not muse_session_id:
+                    self.db.delete_test_chat_session(chat_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    return TestChatCloseResponse(
+                        chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                    )
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    self.db.delete_test_chat_session(chat_id)
+                    return TestChatCloseResponse(
+                        chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+                    )
+                deleted, err_code = await self._attempt_remote_delete_locked(
+                    chat_id,
+                    acc,
+                    target_vm_id=latest["vm_id"],
+                    muse_session_id=muse_session_id,
+                    allow_wake=True,
+                )
+
+        await self.broker.publish("system_updated", self.get_system_status().model_dump())
+        if deleted:
+            return TestChatCloseResponse(
+                chat_id=chat_id, deleted=True, state="deleted", pending_cleanup=False
+            )
+        return TestChatCloseResponse(
+            chat_id=chat_id,
+            deleted=False,
+            state=TestChatState.CLOSING.value,
+            pending_cleanup=True,
+            error_code=err_code,
+        )
+
+    async def sweep_test_chat_sessions(self, now: float | None = None) -> int:
+        """Expire idle Test Chat sessions under account lock and retry deferred deletes."""
+        now = time.time() if now is None else now
+        for expired_new_cid in self.db.delete_expired_new_test_chats(now):
+            self._clear_test_chat_ram(expired_new_cid)
+
+        candidates_by_id: dict[str, dict[str, Any]] = {}
+        for row in self.db.list_expired_active_test_chats(now):
+            candidates_by_id[row["chat_id"]] = row
+        for row in self.db.list_due_test_chat_cleanups(now):
+            candidates_by_id[row["chat_id"]] = row
+
+        changed = False
+        cleaned = 0
+        for row in candidates_by_id.values():
+            cid = row["chat_id"]
+            account_id = row["account_id"]
+            acc_pre = self.db.get_account(account_id)
+            if not acc_pre or acc_pre["status"] == AccountStatus.COOKIE_EXPIRED.value:
+                continue
+
+            async with self.limiter.background_slot():
+                async with self._runtime(account_id).lock:
+                    latest = self.db.get_test_chat_session(cid)
+                    if not latest:
+                        continue
+                    if latest["state"] == TestChatState.ACTIVE.value:
+                        if latest["expires_at"] > now:
+                            continue
+                        self.db.update_test_chat_session(
+                            cid,
+                            {"state": TestChatState.CLOSING.value, "next_cleanup_at": now},
+                            expected_states=(TestChatState.ACTIVE.value,),
+                        )
+                        self._clear_test_chat_ram(cid)
+                        changed = True
+                    elif latest["state"] == TestChatState.CLOSING.value:
+                        due_at = latest.get("next_cleanup_at")
+                        if due_at is not None and due_at > now:
+                            continue
+                    else:
+                        continue
+
+                    acc = self.db.get_account(account_id)
+                    if not acc or acc["status"] == AccountStatus.COOKIE_EXPIRED.value:
+                        continue
+                    sid = (latest.get("muse_session_id") or "").strip()
+                    if not sid:
+                        self.db.delete_test_chat_session(cid)
+                        cleaned += 1
+                        changed = True
+                        continue
+                    deleted, err_code = await self._attempt_remote_delete_locked(
+                        cid,
+                        acc,
+                        target_vm_id=latest["vm_id"],
+                        muse_session_id=sid,
+                        allow_wake=True,
+                    )
+                    if deleted:
+                        cleaned += 1
+                        changed = True
+                    else:
+                        logger.warning(
+                            "Test chat orphan cleanup deferred for %s: %s",
+                            account_id,
+                            err_code,
+                        )
+        if changed:
+            await self.broker.publish("system_updated", self.get_system_status().model_dump())
+        return cleaned

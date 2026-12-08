@@ -106,6 +106,14 @@ class Settings(BaseSettings):
         default=180, alias="WARDEN_WAKE_ALL_TARGET_DURATION_SEC", ge=0, le=900
     )
 
+    # Ephemeral Test Chat
+    warden_test_chat_idle_ttl_sec: int = Field(
+        default=900, alias="WARDEN_TEST_CHAT_IDLE_TTL_SEC", ge=60, le=7200
+    )
+    warden_test_chat_send_budget_sec: float = Field(
+        default=60.0, alias="WARDEN_TEST_CHAT_SEND_BUDGET_SEC", ge=15.0, le=90.0
+    )
+
     # Push Alerting (optional)
     warden_alert_webhook_url: str = Field(default="", alias="WARDEN_ALERT_WEBHOOK_URL")
     warden_alert_provider: Literal["auto", "lark", "telegram", "generic"] = Field(

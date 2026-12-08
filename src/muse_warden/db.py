@@ -67,6 +67,27 @@ CREATE TABLE IF NOT EXISTS channel_bindings (
     updated_at REAL NOT NULL,
     UNIQUE(account_id, channel_type)
 );
+
+CREATE TABLE IF NOT EXISTS test_chat_sessions (
+    chat_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    vm_id TEXT NOT NULL,
+    muse_session_id TEXT,
+    state TEXT NOT NULL,
+    last_activity_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+    next_cleanup_at REAL,
+    last_error_code TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_chat_sessions_state_due
+    ON test_chat_sessions(state, expires_at, next_cleanup_at);
+
+CREATE INDEX IF NOT EXISTS idx_test_chat_sessions_account
+    ON test_chat_sessions(account_id);
 """
 
 
@@ -432,3 +453,228 @@ class Database:
                     "SELECT * FROM channel_bindings ORDER BY account_id ASC, channel_type ASC"
                 ).fetchall()
         return [dict(r) | {"enabled": bool(r["enabled"])} for r in rows]
+
+    # -- Ephemeral Test Chat session metadata repository --------------------
+
+    def create_test_chat_session(self, record: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        created_at = record.get("created_at", now)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO test_chat_sessions (
+                    chat_id, account_id, vm_id, muse_session_id, state,
+                    last_activity_at, expires_at, cleanup_attempts,
+                    next_cleanup_at, last_error_code, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["chat_id"],
+                    record["account_id"],
+                    record["vm_id"],
+                    record.get("muse_session_id"),
+                    record["state"],
+                    record.get("last_activity_at", created_at),
+                    record["expires_at"],
+                    record.get("cleanup_attempts", 0),
+                    record.get("next_cleanup_at"),
+                    record.get("last_error_code"),
+                    created_at,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM test_chat_sessions WHERE chat_id = ?",
+                (record["chat_id"],),
+            ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def get_test_chat_session(self, chat_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM test_chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_test_chat_sessions_for_account(self, account_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM test_chat_sessions WHERE account_id = ? ORDER BY created_at ASC",
+                (account_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_test_chat_session(
+        self,
+        chat_id: str,
+        fields: dict[str, Any],
+        *,
+        expected_states: tuple[str, ...] | None = None,
+    ) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_test_chat_session(chat_id)
+        allowed = {
+            "muse_session_id",
+            "state",
+            "last_activity_at",
+            "expires_at",
+            "cleanup_attempts",
+            "next_cleanup_at",
+            "last_error_code",
+        }
+        payload: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                raise ValueError(f"Unsupported test_chat_sessions column update: {k}")
+            payload[k] = v
+        payload["updated_at"] = time.time()
+
+        cols = ", ".join(f"{k} = ?" for k in payload)
+        vals: list[Any] = list(payload.values()) + [chat_id]
+        sql = f"UPDATE test_chat_sessions SET {cols} WHERE chat_id = ?"
+        if expected_states is not None:
+            if not expected_states:
+                return None
+            placeholders = ", ".join("?" for _ in expected_states)
+            sql += f" AND state IN ({placeholders})"
+            vals.extend(expected_states)
+
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM test_chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_test_chat_session(
+        self,
+        chat_id: str,
+        *,
+        expected_states: tuple[str, ...] | None = None,
+    ) -> bool:
+        sql = "DELETE FROM test_chat_sessions WHERE chat_id = ?"
+        vals: list[Any] = [chat_id]
+        if expected_states is not None:
+            if not expected_states:
+                return False
+            placeholders = ", ".join("?" for _ in expected_states)
+            sql += f" AND state IN ({placeholders})"
+            vals.extend(expected_states)
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def recover_test_chat_sessions_on_startup(self, now: float | None = None) -> dict[str, int]:
+        now = time.time() if now is None else now
+        with self._lock:
+            cur_new = self._conn.execute(
+                "DELETE FROM test_chat_sessions WHERE state = 'new'"
+            )
+            cur_unknown = self._conn.execute(
+                """
+                UPDATE test_chat_sessions
+                SET state = 'start_unknown',
+                    last_error_code = 'START_UNKNOWN',
+                    next_cleanup_at = NULL,
+                    updated_at = ?
+                WHERE state IN ('starting', 'closing_starting')
+                  AND muse_session_id IS NULL
+                """,
+                (now,),
+            )
+            cur_closing = self._conn.execute(
+                """
+                UPDATE test_chat_sessions
+                SET state = 'closing',
+                    next_cleanup_at = ?,
+                    updated_at = ?
+                WHERE (state IN ('starting', 'closing_starting') AND muse_session_id IS NOT NULL)
+                   OR state = 'active'
+                """,
+                (now, now),
+            )
+            self._conn.commit()
+        return {
+            "deleted_new": cur_new.rowcount,
+            "marked_start_unknown": cur_unknown.rowcount,
+            "recovered_closing": cur_closing.rowcount,
+        }
+
+    def delete_expired_new_test_chats(self, now: float | None = None) -> list[str]:
+        now = time.time() if now is None else now
+        with self._lock:
+            new_rows = self._conn.execute(
+                "SELECT chat_id FROM test_chat_sessions WHERE state = 'new' AND expires_at <= ?",
+                (now,),
+            ).fetchall()
+            deleted_ids = [r["chat_id"] for r in new_rows]
+            if deleted_ids:
+                self._conn.execute(
+                    "DELETE FROM test_chat_sessions WHERE state = 'new' AND expires_at <= ?",
+                    (now,),
+                )
+                self._conn.commit()
+        return deleted_ids
+
+    def list_expired_active_test_chats(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM test_chat_sessions
+                WHERE state = 'active' AND expires_at <= ?
+                ORDER BY expires_at ASC
+                """,
+                (now,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_due_test_chat_cleanups(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM test_chat_sessions
+                WHERE state = 'closing'
+                  AND (next_cleanup_at IS NULL OR next_cleanup_at <= ?)
+                ORDER BY COALESCE(next_cleanup_at, 0) ASC, created_at ASC
+                """,
+                (now,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def reset_test_chat_cleanups_for_account(
+        self, account_id: str, now: float | None = None
+    ) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE test_chat_sessions
+                SET next_cleanup_at = ?,
+                    last_error_code = NULL,
+                    updated_at = ?
+                WHERE account_id = ? AND state = 'closing'
+                """,
+                (now, now, account_id),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def count_pending_test_chat_cleanups(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM test_chat_sessions
+                WHERE state IN ('closing', 'closing_starting', 'start_unknown')
+                """
+            ).fetchone()
+        return int(row["cnt"]) if row else 0

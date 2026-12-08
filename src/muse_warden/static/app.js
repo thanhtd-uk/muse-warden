@@ -10,6 +10,7 @@ document.addEventListener("alpine:init", () => {
       counts: {},
       total_accounts: 0,
       wake_all: { running: false, total: 0, completed: 0, succeeded: 0, failed: 0 },
+      test_chat_pending_cleanup: 0,
     },
     sseConnected: false,
     filterStatus: "ALL",
@@ -46,12 +47,48 @@ document.addEventListener("alpine:init", () => {
     eventsTarget: null,
     eventsList: [],
 
+    chatState: {
+      gen: 0,
+      open: false,
+      accountId: "",
+      pickerSearch: "",
+      chatId: null,
+      museSessionId: null,
+      hasSent: false,
+      sending: false,
+      closing: false,
+      deleted: false,
+      showInstructions: false,
+      instructions: "",
+      instructionsApplied: false,
+      draft: "",
+      localSeq: 0,
+      localMessages: [],
+      serverMessages: [],
+      lastWakeMs: null,
+      errorMsg: "",
+      pendingCleanupMsg: "",
+      deliveryUnknown: false,
+      cookieExpired: false,
+      waitingReply: false,
+      waitStartedAt: 0,
+      lastHistoryChangeAt: 0,
+      lastSignature: "",
+      pollInFlight: false,
+      pollTimer: null,
+      tickTimer: null,
+      nowTick: Date.now(),
+    },
+
     async init() {
       await this.refreshAll();
       this.connectSse();
       setInterval(() => {
         if (!this.sseConnected) this.refreshAll();
       }, 15000);
+      window.addEventListener("pagehide", () => {
+        this.cleanupTestChatOnUnload();
+      });
     },
 
     toast(msg) {
@@ -71,7 +108,9 @@ document.addEventListener("alpine:init", () => {
           const j = await res.json();
           if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
         } catch (_) {}
-        throw new Error(detail);
+        const err = new Error(detail);
+        err.status = res.status;
+        throw err;
       }
       return res.json();
     },
@@ -319,6 +358,453 @@ document.addEventListener("alpine:init", () => {
       } catch (err) {
         this.toast(`Events load failed: ${err.message}`);
       }
+    },
+
+    // -- Ephemeral Test Chat ------------------------------------------------
+
+    get aliveAccounts() {
+      return this.accounts.filter((a) => a.enabled && a.status === "ALIVE");
+    },
+
+    get filteredAliveAccounts() {
+      const q = this.chatState.pickerSearch.trim().toLowerCase();
+      return this.aliveAccounts.filter((a) => {
+        if (a.id === this.chatState.accountId) return true;
+        if (!q) return true;
+        return a.id.toLowerCase().includes(q) || a.name.toLowerCase().includes(q);
+      });
+    },
+
+    get chatAccount() {
+      if (!this.chatState.accountId) return null;
+      return this.accounts.find((a) => a.id === this.chatState.accountId) || null;
+    },
+
+    get chatHasRemoteSession() {
+      return Boolean(
+        this.chatState.hasSent ||
+          this.chatState.sending ||
+          this.chatState.museSessionId ||
+          this.chatState.localMessages.some((m) => m.status === "queued" || m.status === "sending" || m.status === "unknown")
+      );
+    },
+
+    get canComposeTestChat() {
+      const acc = this.chatAccount;
+      return Boolean(
+        acc &&
+          acc.enabled &&
+          acc.status === "ALIVE" &&
+          !this.chatState.closing &&
+          !this.chatState.cookieExpired &&
+          !this.chatState.deliveryUnknown
+      );
+    },
+
+    get chatWaitElapsedSec() {
+      if (!this.chatState.waitingReply || !this.chatState.waitStartedAt) return 0;
+      return Math.max(0, Math.floor((this.chatState.nowTick - this.chatState.waitStartedAt) / 1000));
+    },
+
+    get chatDisplayMessages() {
+      const server = this.chatState.serverMessages || [];
+      const out = server.map((m, idx) => ({
+        ...m,
+        _key: `srv-${m.seq ?? idx}-${m.role}`,
+        _localStatus: null,
+        _error: "",
+      }));
+
+      for (const lm of this.chatState.localMessages) {
+        if (lm.matchedSeq != null) continue;
+        out.push({
+          seq: null,
+          id: null,
+          role: "user",
+          text: lm.text,
+          final: true,
+          media_badges: [],
+          _key: `loc-${lm.localId}`,
+          _localStatus: lm.status,
+          _error: lm.error || "",
+        });
+      }
+      return out;
+    },
+
+    resetChatState(accountId = "", open = true) {
+      this.stopChatTimers();
+      const nextGen = (this.chatState.gen || 0) + 1;
+      this.chatState = {
+        gen: nextGen,
+        open,
+        accountId,
+        pickerSearch: "",
+        chatId: null,
+        museSessionId: null,
+        hasSent: false,
+        sending: false,
+        closing: false,
+        deleted: false,
+        showInstructions: false,
+        instructions: "",
+        instructionsApplied: false,
+        draft: "",
+        localSeq: 0,
+        localMessages: [],
+        serverMessages: [],
+        lastWakeMs: null,
+        errorMsg: "",
+        pendingCleanupMsg: "",
+        deliveryUnknown: false,
+        cookieExpired: false,
+        waitingReply: false,
+        waitStartedAt: 0,
+        lastHistoryChangeAt: 0,
+        lastSignature: "",
+        pollInFlight: false,
+        pollTimer: null,
+        tickTimer: null,
+        nowTick: Date.now(),
+      };
+    },
+
+    async openTestChat(acc) {
+      if (this.chatState.open && this.chatHasRemoteSession && (!acc || acc.id !== this.chatState.accountId)) {
+        this.toast("End & delete the active Test Chat first.");
+        return;
+      }
+      if (this.chatState.open && this.chatState.chatId && !this.chatHasRemoteSession) {
+        await this.closeCleanDrawer();
+      }
+      if (this.chatState.open && acc && acc.id === this.chatState.accountId) {
+        return;
+      }
+      this.resetChatState(acc ? acc.id : "", true);
+    },
+
+    onChatAccountPicked() {
+      this.chatState.errorMsg = "";
+      this.chatState.chatId = null;
+      this.chatState.deleted = false;
+    },
+
+    stopChatTimers() {
+      if (this.chatState.pollTimer) {
+        clearTimeout(this.chatState.pollTimer);
+        this.chatState.pollTimer = null;
+      }
+      if (this.chatState.tickTimer) {
+        clearInterval(this.chatState.tickTimer);
+        this.chatState.tickTimer = null;
+      }
+    },
+
+    ensureChatTickTimer() {
+      if (this.chatState.tickTimer) return;
+      this.chatState.tickTimer = setInterval(() => {
+        this.chatState.nowTick = Date.now();
+        if (!this.chatState.waitingReply) {
+          clearInterval(this.chatState.tickTimer);
+          this.chatState.tickTimer = null;
+        }
+      }, 1000);
+    },
+
+    scrollChatToBottom() {
+      this.$nextTick(() => {
+        const el = this.$refs.chatTranscript;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    },
+
+    handleChatKeydown(ev) {
+      if (ev.shiftKey || ev.isComposing) return;
+      ev.preventDefault();
+      this.enqueueChatMessage();
+    },
+
+    enqueueChatMessage() {
+      if (!this.canComposeTestChat) return;
+      const text = this.chatState.draft.trim();
+      if (!text) return;
+      this.chatState.draft = "";
+      this.chatState.errorMsg = "";
+      this.chatState.localSeq += 1;
+      this.chatState.localMessages.push({
+        localId: this.chatState.localSeq,
+        text,
+        status: "queued",
+        matchedSeq: null,
+        error: "",
+      });
+      this.scrollChatToBottom();
+      this.drainChatQueue();
+    },
+
+    async drainChatQueue() {
+      if (this.chatState.sending) return;
+      const myGen = this.chatState.gen;
+      this.chatState.sending = true;
+      try {
+        while (
+          myGen === this.chatState.gen &&
+          this.chatState.open &&
+          !this.chatState.closing &&
+          !this.chatState.deliveryUnknown &&
+          !this.chatState.cookieExpired
+        ) {
+          const nextItem = this.chatState.localMessages.find((m) => m.status === "queued");
+          if (!nextItem) break;
+          nextItem.status = "sending";
+          try {
+            if (!this.chatState.chatId) {
+              const created = await this.api("/api/test-chat", {
+                method: "POST",
+                body: JSON.stringify({ account_id: this.chatState.accountId }),
+              });
+              if (myGen !== this.chatState.gen || !this.chatState.open || this.chatState.closing) {
+                if (created && created.chat_id) {
+                  this.api(`/api/test-chat/${created.chat_id}`, { method: "DELETE" }).catch(() => {});
+                }
+                break;
+              }
+              this.chatState.chatId = created.chat_id;
+            }
+            const sendBody = { text: nextItem.text };
+            if (!this.chatState.hasSent) {
+              const instr = this.chatState.instructions.trim();
+              if (instr) sendBody.instructions = instr;
+            }
+            const res = await this.api(`/api/test-chat/${this.chatState.chatId}/messages`, {
+              method: "POST",
+              body: JSON.stringify(sendBody),
+            });
+            if (myGen !== this.chatState.gen || !this.chatState.open) {
+              break;
+            }
+            if (res.muse_session_id) this.chatState.museSessionId = res.muse_session_id;
+            if (res.instructions_applied) this.chatState.instructionsApplied = true;
+            if (res.woke_vm && res.wake_ms != null) this.chatState.lastWakeMs = res.wake_ms;
+            this.chatState.hasSent = true;
+            if (res.status === "delivery_unknown") {
+              nextItem.status = "unknown";
+              this.chatState.deliveryUnknown = true;
+              await this.pollChatHistory(true);
+              break;
+            }
+            nextItem.status = "sent";
+            this.chatState.waitingReply = true;
+            this.chatState.waitStartedAt = Date.now();
+            this.chatState.lastHistoryChangeAt = Date.now();
+            this.ensureChatTickTimer();
+            this.scheduleChatPoll(350);
+          } catch (err) {
+            if (myGen !== this.chatState.gen || !this.chatState.open) break;
+            const st = err.status || 0;
+            if (st === 400 || st === 401 || st === 409 || st === 422) {
+              nextItem.status = "failed";
+              nextItem.error = err.message;
+              this.chatState.errorMsg = err.message;
+              if (st === 401 || err.message.toLowerCase().includes("cookie")) {
+                this.chatState.cookieExpired = true;
+              }
+            } else {
+              // Network/5xx timeout after POST may have dispatched upstream -> check history
+              nextItem.status = "unknown";
+              this.chatState.deliveryUnknown = true;
+              this.chatState.errorMsg = err.message;
+              if (this.chatState.chatId && this.chatState.museSessionId) {
+                await this.pollChatHistory(true);
+              }
+            }
+            break;
+          }
+        }
+      } finally {
+        if (myGen === this.chatState.gen) {
+          this.chatState.sending = false;
+        }
+      }
+    },
+
+    reconcileLocalMessages(serverMsgs) {
+      const serverUsers = serverMsgs.filter((m) => m.role === "user");
+      let minSeq = 0;
+      for (const lm of this.chatState.localMessages) {
+        if (lm.matchedSeq != null && lm.matchedSeq > minSeq) {
+          minSeq = lm.matchedSeq;
+        }
+      }
+      for (const lm of this.chatState.localMessages) {
+        if (lm.matchedSeq != null) continue;
+        if (lm.status !== "sent" && lm.status !== "unknown") continue;
+        const match = serverUsers.find(
+          (su) => (su.seq || 0) > minSeq && (su.text || "").trim() === (lm.text || "").trim()
+        );
+        if (match && match.seq != null) {
+          lm.matchedSeq = match.seq;
+          lm.status = "sent";
+          minSeq = match.seq;
+        }
+      }
+      const stillUnknown = this.chatState.localMessages.some(
+        (lm) => lm.status === "unknown" && lm.matchedSeq == null
+      );
+      if (this.chatState.deliveryUnknown && !stillUnknown) {
+        this.chatState.deliveryUnknown = false;
+        this.chatState.errorMsg = "";
+      }
+    },
+
+    scheduleChatPoll(delayMs = 2000) {
+      if (this.chatState.pollTimer) clearTimeout(this.chatState.pollTimer);
+      if (!this.chatState.open || this.chatState.closing || !this.chatState.chatId || !this.chatState.museSessionId) {
+        return;
+      }
+      this.chatState.pollTimer = setTimeout(() => {
+        this.pollChatHistory(false);
+      }, delayMs);
+    },
+
+    async pollChatHistory(manual = false) {
+      if (!this.chatState.open || this.chatState.closing || !this.chatState.chatId || !this.chatState.museSessionId) {
+        return;
+      }
+      if (this.chatState.pollInFlight) return;
+      const myGen = this.chatState.gen;
+      this.chatState.pollInFlight = true;
+      let nextDelay = 2000;
+      let shouldResumeQueue = false;
+      try {
+        const res = await this.api(`/api/test-chat/${this.chatState.chatId}/history?limit=200`);
+        if (myGen !== this.chatState.gen || !this.chatState.open || this.chatState.closing) {
+          return;
+        }
+        const msgs = res.messages || [];
+        const wasUnknown = this.chatState.deliveryUnknown;
+        this.reconcileLocalMessages(msgs);
+        if (wasUnknown && !this.chatState.deliveryUnknown) {
+          shouldResumeQueue = true;
+        }
+        const sig = msgs.map((m) => `${m.seq}:${m.final}:${m.text}:${(m.media_badges || []).join(",")}`).join("|");
+        if (sig !== this.chatState.lastSignature) {
+          this.chatState.lastSignature = sig;
+          this.chatState.serverMessages = msgs;
+          this.chatState.lastHistoryChangeAt = Date.now();
+          this.scrollChatToBottom();
+        }
+        if (res.instructions_applied) {
+          this.chatState.instructionsApplied = true;
+        }
+
+        const hasOpenDraft = msgs.some((m) => m.role === "assistant" && m.final === false);
+        let lastUserSeq = 0;
+        let hasFinalReplyAfterUser = false;
+        for (const m of msgs) {
+          if (m.role === "user" && m.seq) lastUserSeq = Math.max(lastUserSeq, m.seq);
+        }
+        for (const m of msgs) {
+          if (m.role === "assistant" && m.final && (m.seq || 0) > lastUserSeq) {
+            hasFinalReplyAfterUser = true;
+          }
+        }
+        const quietMs = Date.now() - (this.chatState.lastHistoryChangeAt || Date.now());
+        const waitMs = Date.now() - (this.chatState.waitStartedAt || Date.now());
+        if (!manual && this.chatState.waitingReply) {
+          if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 20000) {
+            this.chatState.waitingReply = false;
+          } else if (waitMs >= 60000 && !hasOpenDraft) {
+            this.chatState.waitingReply = false;
+          }
+        }
+      } catch (err) {
+        if (myGen !== this.chatState.gen || !this.chatState.open) return;
+        const st = err.status || 0;
+        if (st === 404 || st === 409) {
+          this.chatState.waitingReply = false;
+          this.chatState.errorMsg = "Session was already closed or expired.";
+          return;
+        }
+        if (st === 401 || err.message.toLowerCase().includes("cookie")) {
+          this.chatState.cookieExpired = true;
+          this.chatState.waitingReply = false;
+          this.chatState.errorMsg = err.message;
+          return;
+        }
+        nextDelay = 4000;
+      } finally {
+        if (myGen === this.chatState.gen) {
+          this.chatState.pollInFlight = false;
+        }
+      }
+      if (myGen === this.chatState.gen && this.chatState.open && !this.chatState.closing) {
+        if (shouldResumeQueue) {
+          this.drainChatQueue();
+        }
+        if (this.chatState.waitingReply) {
+          this.scheduleChatPoll(nextDelay);
+        }
+      }
+    },
+
+    async closeCleanDrawer() {
+      const cid = this.chatState.chatId;
+      this.resetChatState("", false);
+      if (cid) {
+        try {
+          const res = await this.api(`/api/test-chat/${cid}`, { method: "DELETE" });
+          if (res && !res.deleted) {
+            this.toast("Cleanup deferred to background sweeper.");
+          }
+        } catch (err) {
+          this.toast(`Cleanup check failed: ${err.message}`);
+        }
+      }
+    },
+
+    async endTestChat() {
+      if (this.chatState.closing) return;
+      this.stopChatTimers();
+      this.chatState.waitingReply = false;
+      const cid = this.chatState.chatId;
+      if (!cid) {
+        this.resetChatState("", false);
+        return;
+      }
+      const myGen = this.chatState.gen;
+      this.chatState.closing = true;
+      this.chatState.errorMsg = "";
+      this.chatState.pendingCleanupMsg = "Deleting chat...";
+      try {
+        const res = await this.api(`/api/test-chat/${cid}`, { method: "DELETE" });
+        if (myGen !== this.chatState.gen) return;
+        if (res.deleted) {
+          this.resetChatState("", false);
+          this.chatState.deleted = true;
+          this.toast("Test chat deleted from VPS and muse.ai.");
+        } else {
+          this.chatState.closing = false;
+          this.chatState.pendingCleanupMsg = `Cleanup pending in background (${res.error_code || res.state}).`;
+          this.toast("Cleanup deferred to background sweeper.");
+        }
+      } catch (err) {
+        if (myGen !== this.chatState.gen) return;
+        this.chatState.closing = false;
+        this.chatState.errorMsg = `Close failed: ${err.message}`;
+        this.chatState.pendingCleanupMsg = "";
+      }
+    },
+
+    cleanupTestChatOnUnload() {
+      if (!this.chatState.open || !this.chatState.chatId || this.chatState.deleted) return;
+      try {
+        fetch(`/api/test-chat/${encodeURIComponent(this.chatState.chatId)}`, {
+          method: "DELETE",
+          keepalive: true,
+          credentials: "same-origin",
+        });
+      } catch (_) {}
     },
   }));
 });

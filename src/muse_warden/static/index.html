@@ -21,6 +21,8 @@
       </div>
       <div class="actions">
         <span class="badge" :class="'badge-' + system.circuit_state" x-text="'CB: ' + system.circuit_state"></span>
+        <span class="badge badge-WAKING" x-show="system.test_chat_pending_cleanup > 0" x-text="'Pending chat cleanup: ' + system.test_chat_pending_cleanup"></span>
+        <button @click="openTestChat(null)">Test Chat</button>
         <button class="primary" @click="openAdd()">+ Add Account</button>
         <button @click="openBulk()">Bulk Import</button>
         <template x-if="!system.wake_all.running">
@@ -115,6 +117,7 @@
               </td>
               <td>
                 <div class="row-actions">
+                  <button class="sm" x-show="acc.status === 'ALIVE'" :disabled="isBusy(acc.id)" @click="openTestChat(acc)">Chat</button>
                   <button class="sm primary" :disabled="isBusy(acc.id)" @click="runAction(acc, 'wake')">Wake</button>
                   <button class="sm" :disabled="isBusy(acc.id)" @click="runAction(acc, 'probe')">Probe</button>
                   <button class="sm" @click="openCookie(acc)">Cookie</button>
@@ -264,6 +267,121 @@
       </div>
       <div class="modal-footer"><button @click="showEventsModal = false">Close</button></div>
     </div>
+  </div>
+
+  <!-- Ephemeral Test Chat Right Drawer (no backdrop close!) -->
+  <div class="drawer-backdrop" x-show="chatState.open">
+    <aside class="drawer" role="dialog" aria-label="Ephemeral Test Chat">
+      <div class="drawer-header">
+        <div class="drawer-title">
+          <div class="drawer-title-row">
+            <strong x-text="chatAccount ? chatAccount.name : 'Test Chat'"></strong>
+            <span class="mono muted" x-show="chatAccount" x-text="chatAccount?.id"></span>
+            <span class="badge" x-show="chatAccount" :class="'badge-' + (chatAccount?.status || 'NEW')" x-text="chatAccount?.status"></span>
+          </div>
+          <div class="muted mono" x-show="chatState.museSessionId" x-text="'session: ' + chatState.museSessionId"></div>
+        </div>
+        <div>
+          <template x-if="!chatHasRemoteSession">
+            <button class="sm" :disabled="chatState.closing" @click="closeCleanDrawer()">Close</button>
+          </template>
+          <template x-if="chatHasRemoteSession">
+            <button class="sm danger" :disabled="chatState.closing" @click="endTestChat()" x-text="chatState.closing ? 'Deleting...' : 'End &amp; Delete'"></button>
+          </template>
+        </div>
+      </div>
+
+      <div class="drawer-banner">
+        <div>Temporary chat. Closing deletes it from this dashboard and muse.ai.</div>
+        <div class="drawer-pills" x-show="chatState.lastWakeMs !== null || chatState.instructionsApplied || chatState.pendingCleanupMsg">
+          <span class="pill-info" x-show="chatState.lastWakeMs !== null" x-text="'⚡ Auto-woke ' + (chatState.lastWakeMs / 1000).toFixed(1) + 's'"></span>
+          <span class="pill-info" x-show="chatState.instructionsApplied">Instructions applied</span>
+          <span class="badge badge-WAKING" x-show="chatState.pendingCleanupMsg" x-text="chatState.pendingCleanupMsg"></span>
+        </div>
+      </div>
+
+      <div class="drawer-picker" x-show="!chatState.hasSent && !chatState.sending && chatState.localMessages.length === 0">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <label class="muted">ALIVE Account (<span x-text="aliveAccounts.length"></span>)</label>
+          <input type="text" style="width:180px; padding:4px 8px; font-size:12px;" placeholder="Filter ALIVE..." x-model="chatState.pickerSearch" />
+        </div>
+        <template x-if="aliveAccounts.length === 0">
+          <div class="error-box" style="margin-top:8px; margin-bottom:0;">
+            No ALIVE accounts right now. Wake an account first, then open Test Chat.
+          </div>
+        </template>
+        <template x-if="aliveAccounts.length > 0">
+          <select x-model="chatState.accountId" @change="onChatAccountPicked()">
+            <option value="">-- Select an ALIVE account --</option>
+            <template x-for="acc in filteredAliveAccounts" :key="acc.id">
+              <option :value="acc.id" x-text="acc.name + ' (' + acc.id + ')'"></option>
+            </template>
+          </select>
+        </template>
+      </div>
+
+      <div class="drawer-instructions" x-show="chatState.accountId">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <button class="sm" type="button" @click="chatState.showInstructions = !chatState.showInstructions" x-text="chatState.showInstructions ? '▾ System Prompt (optional)' : '▸ System Prompt (optional)'"></button>
+          <span class="muted" x-show="chatState.hasSent && chatState.instructionsApplied">Locked for this session</span>
+        </div>
+        <div x-show="chatState.showInstructions" style="margin-top:8px;">
+          <textarea rows="2" x-model="chatState.instructions" :disabled="chatState.hasSent || chatState.sending" placeholder="Optional session instructions (wrapped into 1st message only; never saved to DB)"></textarea>
+        </div>
+      </div>
+
+      <div class="drawer-transcript" x-ref="chatTranscript">
+        <div class="error-box" x-show="chatState.errorMsg" x-text="chatState.errorMsg"></div>
+        <div class="error-box" x-show="chatAccount && chatAccount.status !== 'ALIVE'">
+          Account status changed to <strong x-text="chatAccount?.status"></strong>. Sending is disabled; click End &amp; Delete when done.
+        </div>
+        <div class="error-box" x-show="chatState.deliveryUnknown">
+          Last send status is unknown (network/timeout). Click Refresh to verify before re-sending.
+        </div>
+
+        <template x-if="chatDisplayMessages.length === 0">
+          <div class="chat-empty">
+            <div x-show="!chatState.accountId">Select an ALIVE account above to start a temporary test chat.</div>
+            <div x-show="chatState.accountId">Send a message to start a temporary side chat. You can press Enter multiple times to burst-send.</div>
+          </div>
+        </template>
+
+        <template x-for="msg in chatDisplayMessages" :key="msg._key">
+          <div class="chat-msg" :class="[msg.role === 'user' ? 'chat-user' : 'chat-assistant', msg.final === false ? 'chat-draft' : '']">
+            <div x-show="msg.text" x-text="msg.text"></div>
+            <template x-for="(badge, bIdx) in (msg.media_badges || [])" :key="bIdx">
+              <div class="chat-badge" x-text="badge"></div>
+            </template>
+            <div class="chat-meta">
+              <span x-text="msg.role === 'user' ? 'You' : 'Muse'"></span>
+              <span x-show="msg.final === false">Typing...</span>
+              <span x-show="msg._localStatus === 'queued'">Queued</span>
+              <span x-show="msg._localStatus === 'sending'">Sending...</span>
+              <span x-show="msg._localStatus === 'unknown'">Unconfirmed</span>
+              <span x-show="msg._localStatus === 'failed'" style="color:#ff7b72;" x-text="'Failed: ' + (msg._error || 'error')"></span>
+            </div>
+          </div>
+        </template>
+
+        <div class="chat-status-line" x-show="chatState.waitingReply">
+          <span x-text="'Waiting for reply... (' + chatWaitElapsedSec + 's)'"></span>
+        </div>
+      </div>
+
+      <div class="drawer-composer">
+        <textarea
+          rows="2"
+          x-model="chatState.draft"
+          :disabled="!canComposeTestChat"
+          @keydown.enter="handleChatKeydown($event)"
+          placeholder="Message Muse... (Enter to send / burst-send, Shift+Enter for newline)"
+        ></textarea>
+        <div class="drawer-composer-actions">
+          <button class="sm" type="button" :disabled="!chatState.chatId || !chatState.museSessionId || chatState.pollInFlight" @click="pollChatHistory(true)">Refresh</button>
+          <button class="primary" type="button" :disabled="!canComposeTestChat || !chatState.draft.trim()" @click="enqueueChatMessage()">Send</button>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <div class="toast" x-show="toastMsg" x-text="toastMsg"></div>

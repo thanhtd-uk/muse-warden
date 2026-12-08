@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import email.utils
+import json
 import os
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from typing import Any
 
 from curl_cffi import requests as rq
@@ -53,6 +55,22 @@ class GatewayTimeoutError(TransientGatewayError):
 
 class GatewayWakeNeededError(TransientGatewayError):
     """WebSocket upgrade refused with 502/503/504 indicating hibernated/restarting VM."""
+
+
+class GatewayUpgradeAuthError(TransientGatewayError):
+    """WebSocket upgrade rejected with 401/403 (stale hatch/access token or IP block)."""
+
+
+class SessionNotFoundError(MuseClientError):
+    """Target Muse side-chat session does not exist on the VM (404 / not_found)."""
+
+
+class SessionStartUnknownError(MuseClientError):
+    """Outcome of session.start RPC is ambiguous (timeout/reset/5xx/missing-id after send)."""
+
+
+class SendDeliveryUnknownError(MuseClientError):
+    """Outcome of chat.stream RPC is ambiguous (timeout/reset/5xx after send)."""
 
 
 def parse_retry_after(header_value: str | None) -> float | None:
@@ -173,13 +191,19 @@ class MuseClient:
         access_token: str | None = None,
         json_body: dict[str, Any] | None = None,
         raw_data: bytes | None = None,
+        timeout: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         headers = _hatch_headers(cookies, access_token)
+        req_timeout = (
+            self.http_timeout_sec
+            if timeout is None
+            else min(self.http_timeout_sec, max(1.0, float(timeout)))
+        )
         try:
             with rq.Session(**self._session_kwargs()) as session:
                 kwargs: dict[str, Any] = {
                     "headers": headers,
-                    "timeout": self.http_timeout_sec,
+                    "timeout": req_timeout,
                 }
                 if json_body is not None:
                     kwargs["json"] = json_body
@@ -199,26 +223,32 @@ class MuseClient:
             raise TransientGatewayError(f"{endpoint} unexpected payload type")
         return resp.status_code, data
 
-    def fetch_access_token(self, cookies: str) -> str:
+    def fetch_access_token(self, cookies: str, timeout: float | None = None) -> str:
         _, data = self._post_json(
             "https://muse.ai/api/auth/check",
             "auth/check",
             cookies=cookies,
             raw_data=b"",
+            timeout=timeout,
         )
         token = data.get("access_token")
         if not token:
             raise CookieExpiredError("auth/check missing access_token")
         return str(token)
 
-    def fetch_session_info(self, cookies: str) -> dict[str, Any]:
+    def fetch_session_info(self, cookies: str, timeout: float | None = None) -> dict[str, Any]:
         headers = _hatch_headers(cookies)
+        req_timeout = (
+            self.http_timeout_sec
+            if timeout is None
+            else min(self.http_timeout_sec, max(1.0, float(timeout)))
+        )
         try:
             with rq.Session(**self._session_kwargs()) as session:
                 resp = session.get(
                     "https://muse.ai/api/session",
                     headers=headers,
-                    timeout=self.http_timeout_sec,
+                    timeout=req_timeout,
                 )
         except Exception as exc:
             raise TransientGatewayError(f"api/session request error: {sanitize_error(str(exc))}") from exc
@@ -240,13 +270,16 @@ class MuseClient:
             )
         return info
 
-    def fetch_hatch_token(self, cookies: str, access_token: str, vm_id: str) -> str:
+    def fetch_hatch_token(
+        self, cookies: str, access_token: str, vm_id: str, timeout: float | None = None
+    ) -> str:
         _, data = self._post_json(
             "https://muse.ai/api/hatch/token",
             "hatch/token",
             cookies=cookies,
             access_token=access_token,
             json_body={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
+            timeout=timeout,
         )
         token = data.get("token")
         if not token:
@@ -259,6 +292,7 @@ class MuseClient:
         access_token: str,
         vm_id: str,
         retry_count: int = 0,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         # Always pass Bearer access_token in header, matching muse_cli.cli.cmd_wake.
         _, data = self._post_json(
@@ -267,6 +301,7 @@ class MuseClient:
             cookies=cookies,
             access_token=access_token,
             json_body={"vm_id": vm_id, "retry_count": retry_count},
+            timeout=timeout,
         )
         return data
 
@@ -278,14 +313,16 @@ class MuseClient:
         hatch_token: str,
         *,
         use_proxy: bool,
+        timeout: float | None = None,
     ) -> Gateway:
+        effective_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
         try:
             if use_proxy and self.proxy_url:
                 return _ProxiedGateway(
                     vm_id=vm_id,
                     hatch_token=hatch_token,
                     proxy_url=self.proxy_url,
-                    timeout=self.gateway_timeout_sec,
+                    timeout=effective_timeout,
                 )
             return Gateway(
                 cookies,
@@ -301,7 +338,7 @@ class MuseClient:
             msg = str(exc)
             low = msg.lower()
             if "401" in msg or "403" in msg:
-                raise TransientGatewayError(f"Gateway upgrade rejected: {sanitize_error(msg)}") from exc
+                raise GatewayUpgradeAuthError(f"Gateway upgrade rejected: {sanitize_error(msg)}") from exc
             if (
                 "refused websocket upgrade: 502" in low
                 or "refused websocket upgrade: 503" in low
@@ -318,28 +355,28 @@ class MuseClient:
         vm_id: str,
         access_token: str,
         hatch_token: str,
+        *,
+        timeout: float | None = None,
     ) -> Gateway:
         if not self.proxy_url or self.proxy_wss_mode == "direct":
             return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=False
+                cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
             )
         if self.proxy_wss_mode == "always":
             return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=True
+                cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
             )
         # hybrid: try direct first (fast/0 proxy bandwidth); fall back to proxy on 401/403 upgrade rejection
         try:
             return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=False
+                cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
             )
-        except TransientGatewayError as exc:
-            if isinstance(exc, (GatewayTimeoutError, GatewayWakeNeededError)):
+        except GatewayUpgradeAuthError:
+            if not self.proxy_url:
                 raise
-            if str(exc).startswith("Gateway upgrade rejected:"):
-                return self._open_gateway_once(
-                    cookies, vm_id, access_token, hatch_token, use_proxy=True
-                )
-            raise
+            return self._open_gateway_once(
+                cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
+            )
 
     def probe_gateway(
         self,
@@ -439,5 +476,231 @@ class MuseClient:
                         }
                 time.sleep(1.0)
             raise TimeoutError(f"No assistant reply within {wait_timeout:.0f}s")
+        finally:
+            gw.close()
+
+    # -- Ephemeral Test Chat Gateway Operations -------------------------------
+
+    @staticmethod
+    def _require_session_id(session_id: str) -> str:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id must be a non-empty string for scoped Test Chat")
+        return sid
+
+    @staticmethod
+    def _is_session_missing_error(exc: GatewayError) -> bool:
+        """Strictly distinguish missing-session 404s from 5xx/dependency errors."""
+        if exc.status == -1 or exc.status >= 500:
+            return False
+        raw = exc.payload
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        elif isinstance(raw, dict):
+            parsed = raw
+        else:
+            parsed = None
+
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip().lower()
+                msg = str(err.get("message") or "").strip().lower()
+                if code in ("not_found", "session_not_found"):
+                    return True
+                if "session not found" in msg:
+                    return True
+                if code:
+                    return False
+            elif isinstance(err, str):
+                low_err = err.strip().lower()
+                if low_err in ("not_found", "session_not_found") or "session not found" in low_err:
+                    return True
+                return False
+
+        low = str(raw or "").lower()
+        if exc.status == 404:
+            if "route" in low:
+                return False
+            return "session" in low or "not_found" in low or not low.strip()
+        return "session not found" in low
+
+    def start_test_session_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        title: str = "[warden-test]",
+        timeout: float | None = None,
+        on_created: Callable[[str], None] | None = None,
+    ) -> str:
+        """Create an isolated side chat via session.start, persist via callback, then best-effort rename."""
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            try:
+                res = gw.call_json(
+                    "session.start",
+                    body={
+                        "method": "/api/session/start",
+                        "params": {"origin": "fresh", "lifecycle": "persistent"},
+                    },
+                    timeout=rpc_timeout,
+                )
+            except GatewayError as exc:
+                if exc.status == 429:
+                    raise RateLimitError("session.start rate limited") from exc
+                if 400 <= exc.status < 500:
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+                raise SessionStartUnknownError(
+                    f"session.start failed ambiguously: {sanitize_error(str(exc))}"
+                ) from exc
+            except (TimeoutError, Exception) as exc:
+                raise SessionStartUnknownError(
+                    f"session.start timeout/error: {sanitize_error(str(exc))}"
+                ) from exc
+
+            sid = str((res or {}).get("session_id") or (res or {}).get("id") or "").strip()
+            if not sid:
+                raise SessionStartUnknownError("session.start returned no session_id")
+
+            if on_created is not None:
+                on_created(sid)
+
+            if title:
+                try:
+                    gw.call_json(
+                        "session.rename",
+                        body={"session_id": sid, "title": title},
+                        timeout=min(5.0, rpc_timeout),
+                    )
+                except Exception:
+                    pass
+            return sid
+        finally:
+            gw.close()
+
+    def send_test_message_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        node_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        text: str,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Submit chat.stream to a scoped side chat and await 2xx + end_body send-echo."""
+        sid = self._require_session_id(session_id)
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            params: dict[str, Any] = {
+                "items": [{"type": "text", "text": text}],
+                "node_id": node_id,
+                "capabilities": {},
+                "session_id": sid,
+            }
+            try:
+                gw.request("chat.stream", body=params, timeout=rpc_timeout)
+            except GatewayError as exc:
+                if self._is_session_missing_error(exc):
+                    raise SessionNotFoundError(f"Session `{sid}` not found on VM") from exc
+                if exc.status == 429:
+                    raise RateLimitError("chat.stream rate limited") from exc
+                if 400 <= exc.status < 500:
+                    raise TransientGatewayError(sanitize_error(str(exc))) from exc
+                raise SendDeliveryUnknownError(
+                    f"chat.stream failed ambiguously: {sanitize_error(str(exc))}"
+                ) from exc
+            except (TimeoutError, Exception) as exc:
+                raise SendDeliveryUnknownError(
+                    f"chat.stream timeout/disconnect: {sanitize_error(str(exc))}"
+                ) from exc
+            return {"sent": True}
+        finally:
+            gw.close()
+
+    def fetch_test_history_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        limit: int = 40,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch scoped side-chat history sorted ascending by seq."""
+        sid = self._require_session_id(session_id)
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            try:
+                res = gw.call_json(
+                    "chat.history",
+                    body={"limit": limit, "session_id": sid},
+                    timeout=rpc_timeout,
+                )
+            except GatewayError as exc:
+                if self._is_session_missing_error(exc):
+                    raise SessionNotFoundError(f"Session `{sid}` not found on VM") from exc
+                if exc.status == 429:
+                    raise RateLimitError("chat.history rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"chat.history timeout: {exc}") from exc
+            except Exception as exc:
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            return sorted(res.get("chat_events", []), key=lambda e: e.get("seq") or 0)
+        finally:
+            gw.close()
+
+    def delete_test_session_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        timeout: float | None = None,
+    ) -> bool:
+        """Delete a scoped side chat via session.delete; strict missing-session is treated as deleted."""
+        sid = self._require_session_id(session_id)
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            try:
+                gw.call_json(
+                    "session.delete",
+                    body={"method": "/api/session/delete", "session_id": sid},
+                    timeout=rpc_timeout,
+                )
+            except GatewayError as exc:
+                if self._is_session_missing_error(exc):
+                    return True
+                if exc.status == 429:
+                    raise RateLimitError("session.delete rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"session.delete timeout: {exc}") from exc
+            except Exception as exc:
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            return True
         finally:
             gw.close()

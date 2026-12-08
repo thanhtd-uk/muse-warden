@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -141,6 +141,7 @@ class SystemStatusPublic(BaseModel):
     counts: dict[str, int]
     total_accounts: int
     wake_all: WakeAllStatusPublic
+    test_chat_pending_cleanup: int = 0
 
 
 # -- Channel-Agnostic Phase 2 Contracts ---------------------------------------
@@ -160,3 +161,73 @@ class ChatReply(BaseModel):
     text: str = ""
     resources: list[dict[str, Any]] = Field(default_factory=list)
     raw: dict[str, Any] | None = None
+
+
+# -- Ephemeral Test Chat Contracts --------------------------------------------
+
+
+class TestChatState(str, Enum):
+    NEW = "new"
+    STARTING = "starting"
+    ACTIVE = "active"
+    CLOSING_STARTING = "closing_starting"
+    CLOSING = "closing"
+    START_UNKNOWN = "start_unknown"
+
+
+class TestChatCreateRequest(BaseModel):
+    account_id: str = Field(..., min_length=1, max_length=64)
+
+
+class TestChatCreateResponse(BaseModel):
+    chat_id: str
+    account_id: str
+    vm_id: str
+    state: TestChatState
+    expires_at: float
+
+
+class TestChatSendRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8000)
+    instructions: str | None = Field(default=None, max_length=4000)
+
+
+class TestChatSendResponse(BaseModel):
+    chat_id: str
+    muse_session_id: str | None = None
+    status: Literal["sent", "delivery_unknown"]
+    woke_vm: bool = False
+    wake_ms: int | None = None
+    instructions_applied: bool = False
+    expires_at: float
+    detail: str | None = None
+
+
+class TestChatMessagePublic(BaseModel):
+    seq: int | None = None
+    id: str | None = None
+    role: Literal["user", "assistant"]
+    text: str = ""
+    at_ms: int | None = None
+    final: bool = True
+    media_badges: list[str] = Field(default_factory=list)
+
+
+class TestChatHistoryResponse(BaseModel):
+    chat_id: str
+    account_id: str
+    account_status: AccountStatus
+    state: TestChatState
+    muse_session_id: str | None = None
+    instructions_applied: bool = False
+    pending_cleanup: bool = False
+    expires_at: float
+    messages: list[TestChatMessagePublic] = Field(default_factory=list)
+
+
+class TestChatCloseResponse(BaseModel):
+    chat_id: str
+    deleted: bool
+    state: str
+    pending_cleanup: bool = False
+    error_code: str | None = None
