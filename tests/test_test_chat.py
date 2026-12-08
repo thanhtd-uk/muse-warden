@@ -55,7 +55,7 @@ class StubChatClient:
         self.wake_calls = []
         self.hatch_calls = 0
         self.events_by_session: dict[str, list[dict]] = {}
-        self.approvals_by_session: dict[str, list[dict]] = {}
+        self.approvals_by_session: dict[str, list[dict] | None] = {}
         self.media_by_ref: dict[str, tuple[str, bytes]] = {}
         self.stream_events: list[tuple[str, dict]] = []
         self.next_seq = 1
@@ -147,8 +147,8 @@ class StubChatClient:
         events = self.fetch_test_history_sync(
             cookies, vm_id, access_token, hatch_token, session_id, limit=limit, timeout=timeout
         )
-        approvals = list(self.approvals_by_session.get(session_id, []))
-        return events, approvals
+        approvals = self.approvals_by_session.get(session_id, [])
+        return events, None if approvals is None else list(approvals)
 
     def decide_test_approval_sync(
         self,
@@ -164,7 +164,7 @@ class StubChatClient:
         self.decide_calls.append((vm_id, session_id, approval_id, decision, timeout))
         if self.decide_behavior:
             return self.decide_behavior(vm_id, session_id, approval_id, decision, timeout)
-        cur = self.approvals_by_session.get(session_id, [])
+        cur = self.approvals_by_session.get(session_id) or []
         found = next((a for a in cur if a.get("approval_id") == approval_id), None)
         if not found:
             raise ApprovalNotFoundError(f"Approval `{approval_id}` not pending for `{session_id}`")
@@ -402,6 +402,8 @@ def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
             if method == "egress.approvals":
                 if approvals_mode == "err":
                     raise GatewayError(500, "sentinel error")
+                if approvals_mode == "timeout":
+                    raise TimeoutError()
                 return {"pending": list(pending_items)}
             if method == "egress.approval.decide":
                 aid = (path_params or {}).get("approval_id")
@@ -432,6 +434,7 @@ def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
     client = MuseClient()
 
     # 1. History + strictly scoped approvals (never Main Chat or other side chat, never *_always)
+    pending_items.append(dict(pending_items[0]))
     evs, apps = client.fetch_test_history_with_approvals_sync(
         "hatch_sess=x", "vm-1", "at", "ht", "s-123"
     )
@@ -441,16 +444,25 @@ def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
     assert apps[0]["decision_options"] == ["allow_once", "deny"]
     assert apps[0]["reason"] == "Upload video from side chat"
 
-    # Sentinel error during history polling degrades cleanly to empty approvals
-    approvals_mode = "err"
-    evs2, apps2 = client.fetch_test_history_with_approvals_sync(
-        "hatch_sess=x", "vm-1", "at", "ht", "s-123"
-    )
-    assert len(evs2) == 1 and apps2 == []
+    for approvals_mode in ("err", "timeout"):
+        evs2, apps2 = client.fetch_test_history_with_approvals_sync(
+            "hatch_sess=x", "vm-1", "at", "ht", "s-123"
+        )
+        assert len(evs2) == 1 and apps2 is None
     approvals_mode = "ok"
 
     # 2. decide_test_approval_sync enforces strict session ownership and valid decisions
+    restricted = dict(pending_items[0], approval_id="ap-restricted", decision_options=["allow_always"])
+    pending_items.append(restricted)
+    for options in (None, [], ["allow_always"], "allow_once"):
+        rows = [dict(restricted, decision_options=options)]
+        scoped = client._extract_scoped_approvals({"pending": rows}, "s-123")
+        assert scoped[0]["decision_options"] == (["allow_once", "deny"] if options in (None, []) else [])
+    pending_items.append(dict(restricted, decision_options=["deny"]))
     calls.clear()
+    for decision in ("allow_once", "deny"):
+        with pytest.raises(ValueError, match="not allowed"):
+            client.decide_test_approval_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-restricted", decision)
     with pytest.raises(ApprovalNotFoundError):
         client.decide_test_approval_sync("hatch_sess=x", "vm-1", "at", "ht", "s-123", "ap-main-chat", "allow_once")
     with pytest.raises(ApprovalNotFoundError):
@@ -480,7 +492,7 @@ def test_muse_client_scoped_approvals_decide_and_delete_unblock(monkeypatch):
     assert ("egress.approval.decide", {"approval_id": "ap-stuck-2"}, {"approval_id": "ap-stuck-2", "decision": "deny"}) in calls
     # Never denied Main Chat or other session's approvals!
     assert not any(
-        c[0] == "egress.approval.decide" and (c[1] or {}).get("approval_id") in ("ap-main-chat", "ap-other-side")
+        c[0] == "egress.approval.decide" and (c[1] or {}).get("approval_id") in ("ap-main-chat", "ap-other-side", "ap-restricted")
         for c in calls
     )
     assert ("chat.cancel", None, {"session_id": "s-123"}) in calls
@@ -591,6 +603,9 @@ def test_normalize_reactions_subscribe_scoping_and_stream_reader(monkeypatch):
     )
     assert snap[0] == "approvals"
     assert [a["approval_id"] for a in snap[1]["pending_approvals"]] == ["ap-1"]
+    assert MuseClient._normalize_subscribe_event(
+        {"event": "approvals.snapshot", "payload": {"pending": {}}}, "s-123"
+    ) is None
 
     # 3. stream_test_events_sync parses NDJSON across TimeoutError and exits cleanly on stop_event
     ndjson_line1 = json.dumps(
@@ -844,7 +859,7 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
                     "message_id": "p-100",
                     "kind": "image",
                     "data": {
-                        "images": [{"path": "sandbox://workspace/chart.png", "label": "chart.png"}]
+                        "images": [{"path": "sandbox://workspace/chart.png", "label": "chart.png"}] * 2
                     },
                 },
             }
@@ -865,6 +880,7 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
         assert user_msgs[2].reactions == ["👍"]
         pres_msgs = [m for m in hist.messages if m.media]
         assert len(pres_msgs) == 1
+        assert len(pres_msgs[0].media) == 1
         assert pres_msgs[0].media[0].kind == "image"
         assert pres_msgs[0].media[0].label == "chart.png"
         assert pres_msgs[0].media[0].url.startswith(f"/api/test-chat/{tc.chat_id}/media/")
@@ -885,6 +901,185 @@ async def test_lazy_create_burst_send_no_event_trace_and_system_prompt_projectio
 
         # Zero trace in account_events!
         assert len(db.list_events(acc.id, limit=200)) == events_before
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize("upstream_error", [False, True])
+async def test_media_eof_with_full_queue_releases_stream_slot(tmp_path, monkeypatch, upstream_error):
+    svc, stub, db = _build_service(tmp_path)
+    eof_blocked = asyncio.Event()
+    start_chunks = threading.Event()
+
+    class ObservedQueue(asyncio.Queue):
+        async def put(self, item):
+            if item is None and self.full():
+                eof_blocked.set()
+            await super().put(item)
+
+    chunks = [bytes([i]) for i in range(16)]
+
+    def produce(_ref, stop_event, on_headers, on_chunk, **_kwargs):
+        on_headers("video/mp4", None)
+        assert start_chunks.wait(timeout=5)
+        for chunk in chunks:
+            on_chunk(chunk)
+        if upstream_error:
+            raise TransientGatewayError("upstream interrupted")
+
+    try:
+        acc = await svc.create_account(AccountCreate(name="Media", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True))
+        await svc.probe_account(acc.id)
+        chat = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(chat.chat_id, "hello")
+        media = svc._register_test_chat_media(chat.chat_id, {"path": "sandbox://workspace/clip.mp4"})
+        assert media is not None
+        stub.media_behavior = produce
+        monkeypatch.setattr(asyncio, "Queue", ObservedQueue)
+        _, body = await svc.open_test_chat_media_stream(chat.chat_id, media.media_id)
+        start_chunks.set()
+        try:
+            await asyncio.wait_for(eof_blocked.wait(), timeout=5)
+            for chunk in chunks:
+                assert await asyncio.wait_for(anext(body), timeout=2) == chunk
+            with pytest.raises(TransientGatewayError if upstream_error else StopAsyncIteration):
+                await asyncio.wait_for(anext(body), timeout=2)
+            assert not svc._test_chat_media_streams
+        finally:
+            await body.aclose()
+    finally:
+        start_chunks.set()
+        await svc.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize("expire_while_waiting", [False, True])
+async def test_media_stream_stops_at_expiry(tmp_path, monkeypatch, expire_while_waiting):
+    svc, stub, db = _build_service(tmp_path)
+    waiting_for_chunk = asyncio.Event()
+    release_chunk = threading.Event()
+
+    class ObservedQueue(asyncio.Queue):
+        async def get(self):
+            waiting_for_chunk.set()
+            return await super().get()
+
+    def produce(_ref, _stop_event, on_headers, on_chunk, **_kwargs):
+        on_headers("video/mp4", None)
+        assert release_chunk.wait(timeout=5)
+        on_chunk(b"expired chunk")
+
+    try:
+        acc = await svc.create_account(AccountCreate(
+            name="Expiring Media", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True
+        ))
+        await svc.probe_account(acc.id)
+        chat = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(chat.chat_id, "hello")
+        media = svc._register_test_chat_media(chat.chat_id, {"path": "sandbox://workspace/clip.mp4"})
+        assert media is not None
+        stub.media_behavior = produce
+        monkeypatch.setattr(asyncio, "Queue", ObservedQueue)
+        _, body = await svc.open_test_chat_media_stream(chat.chat_id, media.media_id)
+        if not expire_while_waiting:
+            db.update_test_chat_session(chat.chat_id, {"expires_at": time.time() - 1})
+        next_chunk = asyncio.create_task(anext(body))
+        try:
+            if expire_while_waiting:
+                await asyncio.wait_for(waiting_for_chunk.wait(), timeout=2)
+                db.update_test_chat_session(chat.chat_id, {"expires_at": time.time() - 1})
+            release_chunk.set()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(next_chunk, timeout=2)
+            assert waiting_for_chunk.is_set() is expire_while_waiting
+            assert chat.chat_id not in svc._test_chat_media_streams
+        finally:
+            if not next_chunk.done():
+                next_chunk.cancel()
+                await asyncio.gather(next_chunk, return_exceptions=True)
+            await body.aclose()
+    finally:
+        release_chunk.set()
+        await svc.shutdown()
+        db.close()
+
+
+async def test_sse_missing_session_removes_local_chat_and_publishes_status(tmp_path):
+    svc, stub, db = _build_service(tmp_path)
+
+    def missing(*_args, **_kwargs):
+        raise SessionNotFoundError("Session disappeared")
+
+    try:
+        acc = await svc.create_account(AccountCreate(
+            name="Missing Chat", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True
+        ))
+        await svc.probe_account(acc.id)
+        chat = await svc.create_test_chat(acc.id)
+        cid = chat.chat_id
+        await svc.send_test_chat_message(cid, "hello", instructions="private")
+        assert cid in svc._test_chat_prompts
+        assert cid in svc._test_chat_first_sent
+        assert svc._register_test_chat_media(cid, {"path": "sandbox://workspace/clip.mp4"})
+        stub.stream_behavior = missing
+        stream_ctx = await svc.prepare_test_chat_stream(cid)
+        status_events = svc.broker.subscribe()
+        stream = svc.stream_test_chat_events(stream_ctx)
+        try:
+            await anext(status_events)
+            assert await asyncio.wait_for(anext(stream), timeout=2) == (
+                'event: stream_error\ndata: {"reason":"session_not_found"}\n\n'
+            )
+            assert db.get_test_chat_session(cid) is None
+            assert cid not in svc._test_chat_prompts
+            assert cid not in svc._test_chat_first_sent
+            assert cid not in svc._test_chat_media
+            assert not stub.delete_calls
+            assert (await asyncio.wait_for(anext(status_events), timeout=2)).startswith(
+                "event: system_updated\n"
+            )
+        finally:
+            await stream.aclose()
+            await status_events.aclose()
+    finally:
+        await svc.shutdown()
+        db.close()
+
+
+@pytest.mark.parametrize(("snapshot", "available"), [
+    ({}, False),
+    ({"pending": {}, "pending_approvals": "invalid"}, False),
+    ({"pending": []}, True),
+    ({"pending": {}, "pending_approvals": []}, True),
+])
+async def test_history_approval_snapshot_availability(tmp_path, monkeypatch, snapshot, available):
+    svc, stub, db = _build_service(tmp_path)
+    client = MuseClient()
+
+    def call_json(method, **kwargs):
+        if method == "chat.history":
+            return {"chat_events": stub.events_by_session[kwargs["body"]["session_id"]]}
+        assert method == "egress.approvals"
+        return snapshot
+
+    gateway = SimpleNamespace(call_json=call_json, close=lambda: None)
+    monkeypatch.setattr(client, "_connect_gateway", lambda *_args, **_kwargs: gateway)
+    monkeypatch.setattr(
+        stub, "fetch_test_history_with_approvals_sync", client.fetch_test_history_with_approvals_sync
+    )
+
+    try:
+        acc = await svc.create_account(AccountCreate(
+            name="Approval Chat", cookies="hatch_sess=s1", vm_id="vm-tc", skip_live_check=True
+        ))
+        await svc.probe_account(acc.id)
+        chat = await svc.create_test_chat(acc.id)
+        await svc.send_test_chat_message(chat.chat_id, "hello")
+        history = await svc.get_test_chat_history(chat.chat_id)
+        assert history.approvals_available is available
+        assert history.pending_approvals == []
+        assert [msg.text for msg in history.messages] == ["hello", "reply:hello"]
     finally:
         await svc.shutdown()
         db.close()
@@ -1072,6 +1267,10 @@ async def test_startup_recovery_sweeper_and_delete_account_restrict(tmp_path):
         assert db.get_test_chat_session("tc-active-orphan")["state"] == "closing"
 
         # Dismiss start_unknown via force=True, then test sweeper on expired active + closing
+        with pytest.raises(_TestChatInvalidStateError, match="creation is unconfirmed"):
+            await svc.get_test_chat_history("tc-start-no-id")
+        pending = await svc.close_test_chat("tc-start-no-id")
+        assert not pending.deleted and pending.state == "start_unknown"
         dismissed = await svc.close_test_chat("tc-start-no-id", force_dismiss_unknown=True)
         assert dismissed.deleted is True
 
@@ -1083,6 +1282,26 @@ async def test_startup_recovery_sweeper_and_delete_account_restrict(tmp_path):
         cleaned = await svc.sweep_test_chat_sessions(now=sweep_now)
         assert cleaned == 3  # tc-start-with-id + tc-active-orphan + tc_act
         assert db.count_pending_test_chat_cleanups() == 0
+
+        # The sweeper can recover a stale close using a persisted ID only.
+        for cid, sid in (("tc-stale-known", "sess-stale"), ("tc-stale-unknown", None)):
+            db.create_test_chat_session({
+                "chat_id": cid,
+                "account_id": acc.id,
+                "vm_id": "vm-tc",
+                "muse_session_id": sid,
+                "state": "closing_starting",
+                "last_activity_at": now - 61,
+                "expires_at": now - 1,
+            })
+        remote_deletes = len(stub.delete_calls)
+        assert await svc.sweep_test_chat_sessions(now=sweep_now) == 1
+        assert db.get_test_chat_session("tc-stale-known") is None
+        assert [call[1] for call in stub.delete_calls[remote_deletes:]] == ["sess-stale"]
+        retry = await svc.close_test_chat("tc-stale-unknown")
+        assert not retry.deleted and retry.state == "start_unknown"
+        assert len(stub.delete_calls) == remote_deletes + 1
+        assert (await svc.close_test_chat("tc-stale-unknown", force_dismiss_unknown=True)).deleted
 
         # CookieExpiredError parks cleanup, update_cookie resets & sweeper finishes cleanup
         tc_parked = await svc.create_test_chat(acc.id)
@@ -1133,17 +1352,33 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=7" in ui.text
-        assert "/static/app.js?v=7" in ui.text
+        assert "/static/styles.css?v=8" in ui.text
+        assert "/static/app.js?v=8" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
+        assert '@click="endTestChat()">Retry Delete' in ui.text
+        assert 'x-show="chatState.cleanupDeferredState === \'start_unknown\'"' in ui.text
+        assert '@click="endTestChat(true)"' in ui.text
+        assert "Force Dismiss" in ui.text
         assert "Approval required" in ui.text
         assert "Allow once" in ui.text
         assert "chat-timeline" in ui.text
+        assert "toggleChatTimeline()" in ui.text
+        assert ':key="item.media_id"' in ui.text
+        assert ui.text.count(":key=\"'acc-' + acc.id\"") == 2
+        assert 'x-show="chatState.sessionExpired"' in ui.text
+        assert '@click="resetChatState(chatState.accountId, true)">Start New Chat' in ui.text
+        assert ':disabled="!chatActive || !chatState.chatId || chatState.pollInFlight"' in ui.text
+        assert "x-html" not in ui.text
+        for name in ("Add", "Bulk", "Cookie"):
+            assert f'@click.self="close{name}Modal()"' in ui.text
+            assert f'@click="close{name}Modal()"' in ui.text
+        for decision in ("allow_once", "deny"):
+            assert f"""(ap.decision_options || []).includes('{decision}')""" in ui.text
         assert "chat-reactions" in ui.text
         assert "chat-media-wrap" in ui.text
         assert "loadChatMediaBlob" in ui.text
-        assert ':disabled="isMediaLoading(item.media_id)"' in ui.text
+        assert ':disabled="!chatActive || isMediaLoading(item.media_id)"' in ui.text
         assert ':disabled="chatState.mediaBlobs[item.media_id]?.loading"' not in ui.text
         assert 'class="chat-text-body"' in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
@@ -1155,6 +1390,10 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         js_res = client.get("/static/app.js")
         assert js_res.status_code == 200
         assert js_res.headers.get("cache-control") == "no-cache, must-revalidate"
+        assert "toggleChatTimeline()" in js_res.text
+        assert "requestAnimationFrame(" in js_res.text
+        assert "this.traceSeq += 1" in js_res.text
+        assert "${now}-${steps.length + 1}" not in js_res.text
 
         acc = client.post(
             "/api/accounts",
@@ -1217,6 +1456,14 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert h_ap.headers.get("cache-control") == "no-store"
         assert len(h_ap.json()["pending_approvals"]) == 1
         assert h_ap.json()["pending_approvals"][0]["approval_id"] == "ap-ui-1"
+        assert h_ap.json()["approvals_available"] is True
+        saved = stub.approvals_by_session["sess-1"]
+        stub.approvals_by_session["sess-1"] = None
+        unavailable = client.get(f"/api/test-chat/{chat_id}/history").json()
+        assert unavailable["approvals_available"] is False
+        assert unavailable["pending_approvals"] == []
+        assert unavailable["messages"] == msgs
+        stub.approvals_by_session["sess-1"] = saved
 
         # Invalid decision rejected cleanly with sanitized 422 + no-store
         bad_dec = client.post(
@@ -1233,6 +1480,11 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
             json={"decision": "allow_once"},
         )
         assert miss_dec.status_code == 404
+        assert miss_dec.json()["detail"] == "Approval no longer pending"
+        assert miss_dec.headers["x-test-chat-error"] == "approval_not_pending"
+        missing_chat = client.post("/api/test-chat/missing/approvals/ap-missing/decide", json={"decision": "deny"})
+        assert missing_chat.status_code == 404
+        assert missing_chat.json()["detail"] == "Test chat or account not found"
         assert miss_dec.headers.get("cache-control") == "no-store"
 
         # Valid decision succeeds with no-store, clears pending approval, zero SQLite approval persistence
@@ -1377,7 +1629,12 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert d_pending.json()["pending_cleanup"] is True
         h_closing = client.get(f"/api/test-chat/{chat_id}/history")
         assert h_closing.status_code == 409
+        assert h_closing.headers["x-test-chat-error"] == "session_closed"
         assert h_closing.headers.get("cache-control") == "no-store"
+        for suffix, body in (("messages", {"text": "closed"}), ("approvals/ap/decide", {"decision": "deny"})):
+            conflict = client.post(f"/api/test-chat/{chat_id}/{suffix}", json=body)
+            assert conflict.status_code == 409
+            assert conflict.headers["x-test-chat-error"] == "session_closed"
         assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 1
         assert client.delete(f"/api/accounts/{acc['id']}").status_code == 409
 
@@ -1389,3 +1646,23 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert client.get("/api/system").json()["test_chat_pending_cleanup"] == 0
         assert app.state.service._test_chat_media == {}
         assert client.get(all_media[0]["url"]).status_code == 404
+        assert client.post(f"/api/test-chat/{chat_id}/messages", json={"text": "expired"}).status_code == 404
+        assert client.get(f"/api/test-chat/{chat_id}/history").status_code == 404
+
+        def unknown_start(*_args):
+            raise SessionStartUnknownError("start timed out")
+
+        stub.start_behavior = unknown_start
+        unknown_url = "/api/test-chat/" + client.post(
+            "/api/test-chat", json={"account_id": acc["id"]}
+        ).json()["chat_id"]
+        remote_deletes = list(stub.delete_calls)
+        assert client.post(f"{unknown_url}/messages", json={"text": "unknown"}).status_code == 502
+        retry = client.delete(unknown_url)
+        assert retry.status_code == 202
+        assert retry.json()["state"] == "start_unknown"
+        dismissed = client.delete(f"{unknown_url}?force_dismiss_unknown=true")
+        assert dismissed.status_code == 200
+        assert dismissed.json()["deleted"] is True
+        assert client.get(f"{unknown_url}/history").status_code == 404
+        assert stub.delete_calls == remote_deletes

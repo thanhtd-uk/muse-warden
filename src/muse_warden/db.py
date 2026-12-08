@@ -643,11 +643,12 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT * FROM test_chat_sessions
-                WHERE state = 'closing'
-                  AND (next_cleanup_at IS NULL OR next_cleanup_at <= ?)
+                WHERE (state = 'closing'
+                       AND (next_cleanup_at IS NULL OR next_cleanup_at <= ?))
+                   OR (state = 'closing_starting' AND expires_at <= ?)
                 ORDER BY COALESCE(next_cleanup_at, 0) ASC, created_at ASC
                 """,
-                (now,),
+                (now, now),
             ).fetchall()
         return [dict(r) for r in rows]
 

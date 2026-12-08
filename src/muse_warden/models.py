@@ -266,6 +266,7 @@ class TestChatHistoryResponse(BaseModel):
     expires_at: float
     messages: list[TestChatMessagePublic] = Field(default_factory=list)
     pending_approvals: list[TestChatApprovalPublic] = Field(default_factory=list)
+    approvals_available: bool = True
 
 
 class TestChatCloseResponse(BaseModel):

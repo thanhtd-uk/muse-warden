@@ -759,18 +759,18 @@ class MuseClient:
     @classmethod
     def _extract_scoped_approvals(
         cls, res: Any, session_id: str
-    ) -> list[dict[str, Any]]:
-        """Filter Sentinel pending approvals strictly to side-chat `session_id`."""
+    ) -> list[dict[str, Any]] | None:
+        """Filter a valid Sentinel snapshot strictly to side-chat `session_id`."""
         sid = (session_id or "").strip()
         if not sid or not isinstance(res, dict):
-            return []
+            return None
         items = res.get("pending")
-        if items is None:
+        if not isinstance(items, list):
             items = res.get("pending_approvals")
         if not isinstance(items, list):
-            return []
+            return None
 
-        out: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -785,7 +785,9 @@ class MuseClient:
 
             raw_opts = item.get("decision_options")
             parsed_opts: list[str] = []
-            if isinstance(raw_opts, list):
+            if raw_opts is None or raw_opts == []:
+                parsed_opts = ["allow_once", "deny"]
+            elif isinstance(raw_opts, list):
                 for opt in raw_opts:
                     kind = (
                         opt.get("kind")
@@ -795,10 +797,11 @@ class MuseClient:
                     norm = str(kind or "").strip().lower()
                     if norm in ("allow_once", "deny") and norm not in parsed_opts:
                         parsed_opts.append(norm)
-                if not parsed_opts and len(raw_opts) == 0:
-                    parsed_opts = ["allow_once", "deny"]
-            elif raw_opts is None:
-                parsed_opts = ["allow_once", "deny"]
+            if approval_id in by_id:
+                # Conflicting duplicate rows must not broaden the set of permitted decisions.
+                previous = by_id[approval_id]["decision_options"]
+                by_id[approval_id]["decision_options"] = [opt for opt in previous if opt in parsed_opts]
+                continue
 
             display = item.get("display") if isinstance(item.get("display"), dict) else {}
             action_label = str(
@@ -818,18 +821,16 @@ class MuseClient:
             req_ms = item.get("requested_at_ms")
             requested_at_ms = int(req_ms) if isinstance(req_ms, (int, float)) else None
 
-            out.append(
-                {
-                    "approval_id": approval_id,
-                    "action_label": action_label or "Approval required",
-                    "display_name": display_name,
-                    "reason": reason,
-                    "preview": preview,
-                    "decision_options": parsed_opts,
-                    "requested_at_ms": requested_at_ms,
-                }
-            )
-        return out
+            by_id[approval_id] = {
+                "approval_id": approval_id,
+                "action_label": action_label or "Approval required",
+                "display_name": display_name,
+                "reason": reason,
+                "preview": preview,
+                "decision_options": parsed_opts,
+                "requested_at_ms": requested_at_ms,
+            }
+        return list(by_id.values())
 
     def start_test_session_sync(
         self,
@@ -967,7 +968,7 @@ class MuseClient:
         timeout: float | None = None,
         *,
         include_approvals: bool = True,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
         """Fetch scoped side-chat history plus best-effort session-scoped Sentinel approvals."""
         sid = self._require_session_id(session_id)
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
@@ -995,15 +996,16 @@ class MuseClient:
                 raise TransientGatewayError(sanitize_error(str(exc))) from exc
             events = sorted(res.get("chat_events", []), key=lambda e: e.get("seq") or 0)
 
-            approvals: list[dict[str, Any]] = []
-            if include_approvals:
-                rem_app = deadline - time.monotonic()
-                if rem_app > 1.0:
-                    try:
-                        app_res = gw.call_json("egress.approvals", timeout=min(5.0, rem_app))
-                        approvals = self._extract_scoped_approvals(app_res, sid)
-                    except Exception:
-                        approvals = []
+            if not include_approvals:
+                return events, []
+            rem_app = deadline - time.monotonic()
+            approvals: list[dict[str, Any]] | None = None
+            if rem_app > 1.0:
+                try:
+                    app_res = gw.call_json("egress.approvals", timeout=min(5.0, rem_app))
+                    approvals = self._extract_scoped_approvals(app_res, sid)
+                except Exception:
+                    pass  # History is usable even when the approval snapshot is unavailable.
             return events, approvals
         finally:
             gw.close()
@@ -1049,13 +1051,15 @@ class MuseClient:
                 raise TransientGatewayError(sanitize_error(str(exc))) from exc
 
             scoped = self._extract_scoped_approvals(app_res, sid)
+            if scoped is None:
+                raise TransientGatewayError("Malformed egress.approvals snapshot")
             target = next((item for item in scoped if item["approval_id"] == aid), None)
             if target is None:
                 raise ApprovalNotFoundError(
                     f"Approval `{aid}` not found or not pending for session `{sid}`"
                 )
             allowed_opts = target.get("decision_options") or []
-            if allowed_opts and norm_decision not in allowed_opts:
+            if norm_decision not in allowed_opts:
                 raise ValueError(f"Decision '{norm_decision}' not allowed for approval `{aid}`")
 
             rem_decide = max(1.0, deadline - time.monotonic())
@@ -1123,7 +1127,9 @@ class MuseClient:
                 if rem > 1.2:
                     try:
                         app_res = gw.call_json("egress.approvals", timeout=min(4.0, rem))
-                        for item in self._extract_scoped_approvals(app_res, sid):
+                        for item in self._extract_scoped_approvals(app_res, sid) or []:
+                            if "deny" not in item["decision_options"]:
+                                continue
                             aid = item["approval_id"]
                             rem_d = deadline - time.monotonic()
                             if rem_d <= 1.0:
@@ -1198,6 +1204,8 @@ class MuseClient:
 
         if ev_name == "approvals.snapshot":
             scoped = cls._extract_scoped_approvals(payload, sid)
+            if scoped is None:
+                return None
             return ("approvals", {"pending_approvals": scoped, "ts_ms": ts_ms})
 
         ev_sid = ""

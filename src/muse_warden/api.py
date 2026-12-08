@@ -53,12 +53,18 @@ from .service import (
     AccountNotFoundError,
     MuseAccountService,
     TestChatCleanupPendingError,
+    TestChatClosedError,
     TestChatInvalidStateError,
     TestChatNotFoundError,
 )
 from .sse import EventBroker
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _chat_conflict(exc: ValueError) -> HTTPException:
+    headers = {"X-Test-Chat-Error": "session_closed"} if isinstance(exc, TestChatClosedError) else None
+    return HTTPException(status_code=409, detail=str(exc), headers=headers)
 
 
 def create_app(
@@ -276,7 +282,7 @@ def create_app(
         except (AccountNotFoundError, TestChatNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="Test chat or account not found") from exc
         except TestChatInvalidStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise _chat_conflict(exc) from exc
         except CookieExpiredError as exc:
             raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
         except RateLimitError as exc:
@@ -296,7 +302,7 @@ def create_app(
         except (AccountNotFoundError, TestChatNotFoundError) as exc:
             raise HTTPException(status_code=404, detail="Test chat or account not found") from exc
         except TestChatInvalidStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise _chat_conflict(exc) from exc
         except CookieExpiredError as exc:
             raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
         except RateLimitError as exc:
@@ -319,12 +325,15 @@ def create_app(
             return await service.decide_test_chat_approval(
                 chat_id, approval_id, payload.decision
             )
-        except (AccountNotFoundError, TestChatNotFoundError, ApprovalNotFoundError) as exc:
+        except ApprovalNotFoundError as exc:
             raise HTTPException(
-                status_code=404, detail="Test chat or approval not found"
+                status_code=404, detail="Approval no longer pending",
+                headers={"X-Test-Chat-Error": "approval_not_pending"},
             ) from exc
-        except (TestChatInvalidStateError, ValueError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (AccountNotFoundError, TestChatNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="Test chat or account not found") from exc
+        except ValueError as exc:
+            raise _chat_conflict(exc) from exc
         except CookieExpiredError as exc:
             raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
         except RateLimitError as exc:
@@ -409,8 +418,11 @@ def create_app(
     async def close_test_chat(
         chat_id: str,
         force: bool = Query(default=False),
+        force_dismiss_unknown: bool = Query(default=False),
     ) -> JSONResponse:
-        res = await service.close_test_chat(chat_id, force_dismiss_unknown=force)
+        res = await service.close_test_chat(
+            chat_id, force_dismiss_unknown=force_dismiss_unknown or force
+        )
         return JSONResponse(
             content=res.model_dump(),
             status_code=200 if res.deleted else 202,

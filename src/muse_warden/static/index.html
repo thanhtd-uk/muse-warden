@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -88,7 +88,7 @@
           <template x-if="filteredAccounts.length === 0">
             <tr><td colspan="8" class="muted" style="text-align:center; padding:24px;">No accounts matching filter.</td></tr>
           </template>
-          <template x-for="acc in filteredAccounts" :key="acc.id">
+          <template x-for="acc in filteredAccounts" :key="'acc-' + acc.id">
             <tr>
               <td>
                 <div style="font-weight:600" x-text="acc.name"></div>
@@ -134,7 +134,7 @@
   </div>
 
   <!-- Add Account Modal -->
-  <div class="modal-backdrop" x-show="showAddModal" @click.self="showAddModal = false">
+  <div class="modal-backdrop" x-show="showAddModal" @click.self="closeAddModal()">
     <div class="modal">
       <h2>Add Muse Account</h2>
       <div class="error-box" x-show="addError" x-text="addError"></div>
@@ -167,14 +167,14 @@
         <span>Skip live auth/check validation on save</span>
       </label>
       <div class="modal-footer">
-        <button @click="showAddModal = false">Cancel</button>
+        <button @click="closeAddModal()">Cancel</button>
         <button class="primary" :disabled="addBusy" @click="submitAdd()" x-text="addBusy ? 'Validating...' : 'Save Account'"></button>
       </div>
     </div>
   </div>
 
   <!-- Bulk Import Modal -->
-  <div class="modal-backdrop" x-show="showBulkModal" @click.self="showBulkModal = false">
+  <div class="modal-backdrop" x-show="showBulkModal" @click.self="closeBulkModal()">
     <div class="modal">
       <h2>Bulk Import Accounts</h2>
       <div class="error-box" x-show="bulkError" x-text="bulkError"></div>
@@ -198,14 +198,14 @@
         <span>Run live auth/check for every row during import (slower)</span>
       </label>
       <div class="modal-footer">
-        <button @click="showBulkModal = false">Close</button>
+        <button @click="closeBulkModal()">Close</button>
         <button class="primary" :disabled="bulkBusy" @click="submitBulk()" x-text="bulkBusy ? 'Importing...' : 'Import'"></button>
       </div>
     </div>
   </div>
 
   <!-- Update Cookie Modal -->
-  <div class="modal-backdrop" x-show="showCookieModal" @click.self="showCookieModal = false">
+  <div class="modal-backdrop" x-show="showCookieModal" @click.self="closeCookieModal()">
     <div class="modal">
       <h2>Update Cookie: <span class="mono" x-text="cookieTarget?.id"></span></h2>
       <p class="muted">Saved cookies are encrypted at rest and never displayed back. Paste new cookies below to overwrite.</p>
@@ -219,7 +219,7 @@
         <span>Skip live auth/check validation</span>
       </label>
       <div class="modal-footer">
-        <button @click="showCookieModal = false">Cancel</button>
+        <button @click="closeCookieModal()">Cancel</button>
         <button class="primary" :disabled="cookieBusy" @click="submitCookie()" x-text="cookieBusy ? 'Checking...' : 'Update Cookie'"></button>
       </div>
     </div>
@@ -292,17 +292,28 @@
 
       <div class="drawer-subbar">
         <span>
-          Temporary chat &middot; deleted on close
+          Temporary chat<span x-show="chatActive"> &middot; deleted on close</span>
           <span class="mono" x-show="chatState.museSessionId" :title="chatState.museSessionId || ''" x-text="' · ' + (chatState.museSessionId ? chatState.museSessionId.slice(0, 8) + '…' : '')"></span>
         </span>
         <div class="drawer-pills" x-show="chatState.lastWakeMs !== null || chatState.instructionsApplied || chatState.pendingCleanupMsg">
           <span class="pill-info" x-show="chatState.lastWakeMs !== null" x-text="'⚡ Auto-woke ' + (chatState.lastWakeMs / 1000).toFixed(1) + 's'"></span>
           <span class="pill-info" x-show="chatState.instructionsApplied">Instructions applied</span>
-          <span class="badge badge-WAKING" x-show="chatState.pendingCleanupMsg" x-text="chatState.pendingCleanupMsg"></span>
+          <span role="status" x-show="chatState.pendingCleanupMsg" x-text="chatState.pendingCleanupMsg"></span>
+          <div class="drawer-pills" x-show="chatState.cleanupDeferred" role="group" aria-label="Deferred cleanup">
+            <button class="sm" type="button" :disabled="chatState.closing" @click="endTestChat()">Retry Delete</button>
+            <button class="sm danger" type="button" :disabled="chatState.closing"
+              x-show="chatState.cleanupDeferredState === 'start_unknown'" @click="endTestChat(true)"
+              title="Remove the local test chat record">Force Dismiss</button>
+          </div>
         </div>
       </div>
 
-      <div class="drawer-picker" x-show="!chatState.hasSent && !chatState.sending && chatState.localMessages.length === 0">
+      <div class="drawer-subbar" x-show="chatState.sessionExpired" role="status">
+        <strong>This chat has expired or closed.</strong>
+        <button class="sm" type="button" @click="resetChatState(chatState.accountId, true)">Start New Chat</button>
+      </div>
+
+      <div class="drawer-picker" x-show="chatActive && !chatState.hasSent && !chatState.sending && chatState.localMessages.length === 0">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
           <label class="muted">ALIVE Account (<span x-text="aliveAccounts.length"></span>)</label>
           <input type="text" style="width:170px; padding:4px 8px; font-size:12px;" placeholder="Filter ALIVE..." x-model="chatState.pickerSearch" />
@@ -315,14 +326,14 @@
         <template x-if="aliveAccounts.length > 0">
           <select x-model="chatState.accountId" @change="onChatAccountPicked()">
             <option value="">-- Select an ALIVE account --</option>
-            <template x-for="acc in filteredAliveAccounts" :key="acc.id">
+            <template x-for="acc in filteredAliveAccounts" :key="'acc-' + acc.id">
               <option :value="acc.id" x-text="acc.name + ' (' + acc.id + ')'"></option>
             </template>
           </select>
         </template>
       </div>
 
-      <div class="drawer-instructions" x-show="chatState.accountId && (!chatState.hasSent || chatState.instructionsApplied)">
+      <div class="drawer-instructions" x-show="chatActive && chatState.accountId && (!chatState.hasSent || chatState.instructionsApplied)">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <button class="sm ghost-btn" type="button" @click="chatState.showInstructions = !chatState.showInstructions" x-text="chatState.showInstructions ? '▾ System Prompt (optional)' : '▸ System Prompt (optional)'"></button>
           <span class="muted" style="font-size:11px;" x-show="chatState.hasSent && chatState.instructionsApplied">Locked for session</span>
@@ -334,14 +345,14 @@
 
       <div class="drawer-transcript" x-ref="chatTranscript">
         <div class="error-box" x-show="chatState.errorMsg" x-text="chatState.errorMsg"></div>
-        <div class="error-box" x-show="chatAccount && chatAccount.status !== 'ALIVE'">
+        <div class="error-box" x-show="chatActive && chatAccount && chatAccount.status !== 'ALIVE'">
           Account status changed to <strong x-text="chatAccount?.status"></strong>. Sending is disabled; click End &amp; Delete when done.
         </div>
         <div class="error-box" x-show="chatState.deliveryUnknown">
           Last send status is unknown (network/timeout). Click Refresh to verify before re-sending.
         </div>
 
-        <template x-if="chatDisplayMessages.length === 0">
+        <template x-if="chatActive && chatDisplayMessages.length === 0">
           <div class="chat-empty">
             <div x-show="!chatState.accountId">Select an ALIVE account above to start a temporary test chat.</div>
             <div x-show="chatState.accountId">Send a message to start a temporary side chat. Press Enter repeatedly to burst-send.</div>
@@ -388,7 +399,7 @@
                             <button
                               class="sm primary"
                               type="button"
-                              :disabled="isMediaLoading(item.media_id)"
+                              :disabled="!chatActive || isMediaLoading(item.media_id)"
                               @click="loadChatMediaBlob(item)"
                               x-text="isMediaLoading(item.media_id) ? 'Loading…' : 'Load &amp; Play'"
                             ></button>
@@ -420,7 +431,7 @@
                             <button
                               class="sm primary"
                               type="button"
-                              :disabled="isMediaLoading(item.media_id)"
+                              :disabled="!chatActive || isMediaLoading(item.media_id)"
                               @click="loadChatMediaBlob(item)"
                               x-text="isMediaLoading(item.media_id) ? 'Loading…' : 'Load &amp; Play'"
                             ></button>
@@ -506,16 +517,16 @@
               <button
                 class="sm primary"
                 type="button"
-                x-show="!ap.decision_options || !ap.decision_options.length || ap.decision_options.includes('allow_once')"
-                :disabled="chatState.decidingApprovalId !== null || chatState.closing"
+                x-show="(ap.decision_options || []).includes('allow_once')"
+                :disabled="chatState.decidingApprovalId !== null || !chatActive || chatState.cookieExpired"
                 @click="decideChatApproval(ap.approval_id, 'allow_once')"
                 x-text="chatState.decidingApprovalId === ap.approval_id ? 'Submitting…' : 'Allow once'"
               ></button>
               <button
                 class="sm danger"
                 type="button"
-                x-show="!ap.decision_options || !ap.decision_options.length || ap.decision_options.includes('deny')"
-                :disabled="chatState.decidingApprovalId !== null || chatState.closing"
+                x-show="(ap.decision_options || []).includes('deny')"
+                :disabled="chatState.decidingApprovalId !== null || !chatActive || chatState.cookieExpired"
                 @click="decideChatApproval(ap.approval_id, 'deny')"
                 x-text="chatState.decidingApprovalId === ap.approval_id ? 'Submitting…' : 'Deny'"
               ></button>
@@ -525,7 +536,7 @@
       </div>
 
       <div class="chat-timeline" x-show="chatState.traceSteps.length > 0 || chatState.waitingReply || chatState.pendingApprovals.length > 0">
-        <button class="chat-timeline-toggle" type="button" @click="chatState.showTimeline = !chatState.showTimeline">
+        <button class="chat-timeline-toggle" type="button" @click="toggleChatTimeline()">
           <span class="chat-timeline-left">
             <span
               class="pulse-dot"
@@ -560,7 +571,7 @@
           placeholder="Message Muse… (Enter to send, Shift+Enter newline)"
         ></textarea>
         <div class="drawer-composer-actions">
-          <button class="sm ghost-btn" type="button" :disabled="!chatState.chatId || !chatState.museSessionId || chatState.pollInFlight" @click="pollChatHistory(true)">Refresh</button>
+          <button class="sm ghost-btn" type="button" :disabled="!chatActive || !chatState.chatId || chatState.pollInFlight" @click="pollChatHistory(true)">Refresh</button>
           <button class="primary sm" type="button" :disabled="!canComposeTestChat || !chatState.draft.trim()" @click="enqueueChatMessage()">Send</button>
         </div>
       </div>

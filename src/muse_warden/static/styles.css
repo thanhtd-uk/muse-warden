@@ -674,6 +674,7 @@ button.ghost-btn:hover {
 .chat-timeline {
   border-top: 1px solid var(--border);
   background: #131922;
+  flex-shrink: 0;
 }
 
 .chat-timeline-toggle {

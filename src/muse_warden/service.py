@@ -93,6 +93,10 @@ class TestChatInvalidStateError(ValueError):
     pass
 
 
+class TestChatClosedError(TestChatInvalidStateError):
+    """The chat can no longer accept sends, polls or decisions."""
+
+
 class TestChatCleanupPendingError(RuntimeError):
     pass
 
@@ -1644,6 +1648,12 @@ class MuseAccountService:
         self._test_chat_first_sent.discard(chat_id)
         self._test_chat_media.pop(chat_id, None)
 
+    async def _remove_missing_test_chat(self, chat_id: str) -> None:
+        removed = self.db.delete_test_chat_session(chat_id)
+        self._clear_test_chat_ram(chat_id)
+        if removed:
+            await self.broker.publish("system_updated", self.get_system_status().model_dump())
+
     async def _run_shielded_test_chat(self, coro: Awaitable[Any]) -> Any:
         task: asyncio.Task[Any] = asyncio.create_task(coro)
         self._active_test_chat_tasks.add(task)
@@ -1839,7 +1849,7 @@ class MuseAccountService:
                 if not sess:
                     raise TestChatNotFoundError(chat_id)
                 if sess["state"] not in (TestChatState.NEW.value, TestChatState.ACTIVE.value):
-                    raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+                    raise TestChatClosedError("Test chat is closing or unavailable.")
 
                 now = time.time()
                 if sess["expires_at"] <= now:
@@ -1857,7 +1867,7 @@ class MuseAccountService:
                             "system_updated", self.get_system_status().model_dump()
                         )
                     self._clear_test_chat_ram(chat_id)
-                    raise TestChatInvalidStateError("Test chat session expired.")
+                    raise TestChatClosedError("Test chat session expired.")
 
                 acc = self.db.get_account(account_id)
                 if not acc:
@@ -1984,7 +1994,7 @@ class MuseAccountService:
                         await self.broker.publish(
                             "system_updated", self.get_system_status().model_dump()
                         )
-                        raise TestChatInvalidStateError("Test chat was closed.")
+                        raise TestChatClosedError("Test chat was closed.")
 
                     sess = self.db.update_test_chat_session(
                         chat_id,
@@ -1992,7 +2002,7 @@ class MuseAccountService:
                         expected_states=(TestChatState.STARTING.value,),
                     )
                     if sess is None:
-                        raise TestChatInvalidStateError("Test chat closed during start.")
+                        raise TestChatClosedError("Test chat closed during start.")
 
                 muse_session_id = (sess.get("muse_session_id") or "").strip()
                 if not muse_session_id:
@@ -2054,11 +2064,7 @@ class MuseAccountService:
                         detail="Send outcome unknown; refresh history before retrying.",
                     )
                 except SessionNotFoundError as exc:
-                    self.db.delete_test_chat_session(chat_id)
-                    self._clear_test_chat_ram(chat_id)
-                    await self.broker.publish(
-                        "system_updated", self.get_system_status().model_dump()
-                    )
+                    await self._remove_missing_test_chat(chat_id)
                     raise TestChatNotFoundError(str(exc)) from exc
                 except CookieExpiredError:
                     self._nudge_account_on_confirmed_cookie_expiry(account_id)
@@ -2141,11 +2147,14 @@ class MuseAccountService:
             text = m.get("text") or ""
             badges: list[str] = []
             media_items: list[TestChatMediaPublic] = []
+            seen_media: set[str] = set()
             card_items: list[TestChatLinkCardPublic] = []
             for f in m.get("files") or []:
                 registered = self._register_test_chat_media(chat_id, f)
                 if registered is not None:
-                    media_items.append(registered)
+                    if registered.media_id not in seen_media:
+                        seen_media.add(registered.media_id)
+                        media_items.append(registered)
                 else:
                     kind = str(f.get("kind") or "file").capitalize()
                     label = str(f.get("label") or os.path.basename(str(f.get("path") or "")) or "artifact")
@@ -2226,14 +2235,12 @@ class MuseAccountService:
         pre = self.db.get_test_chat_session(chat_id)
         if not pre:
             raise TestChatNotFoundError(chat_id)
-        if pre["state"] in (
-            TestChatState.CLOSING.value,
-            TestChatState.CLOSING_STARTING.value,
-            TestChatState.START_UNKNOWN.value,
-        ):
-            raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+        if pre["state"] == TestChatState.START_UNKNOWN.value:
+            raise TestChatInvalidStateError("Chat creation is unconfirmed. Use End & Delete for cleanup status.")
+        if pre["state"] in (TestChatState.CLOSING.value, TestChatState.CLOSING_STARTING.value):
+            raise TestChatClosedError("Test chat is closing or unavailable.")
         if pre["expires_at"] <= time.time():
-            raise TestChatInvalidStateError("Test chat session expired.")
+            raise TestChatClosedError("Test chat session expired.")
 
         account_id = pre["account_id"]
         acc_pre = self.db.get_account(account_id)
@@ -2259,9 +2266,9 @@ class MuseAccountService:
                 if not sess:
                     raise TestChatNotFoundError(chat_id)
                 if sess["state"] != TestChatState.ACTIVE.value:
-                    raise TestChatInvalidStateError("Test chat is closing or unavailable.")
+                    raise TestChatClosedError("Test chat is closing or unavailable.")
                 if sess["expires_at"] <= time.time():
-                    raise TestChatInvalidStateError("Test chat session expired.")
+                    raise TestChatClosedError("Test chat session expired.")
                 acc = self.db.get_account(account_id)
                 if not acc:
                     raise AccountNotFoundError(account_id)
@@ -2287,7 +2294,7 @@ class MuseAccountService:
                     history_fn = lambda at, ht, to: self._run_io(
                         lambda c, v, a, h, s, lim, timeout: (
                             self.client.fetch_test_history_sync(c, v, a, h, s, lim, timeout),
-                            [],
+                            None,
                         ),
                         cookies,
                         vm_id,
@@ -2310,11 +2317,7 @@ class MuseAccountService:
                         op_fn=history_fn,
                     )
                 except SessionNotFoundError as exc:
-                    self.db.delete_test_chat_session(chat_id)
-                    self._clear_test_chat_ram(chat_id)
-                    await self.broker.publish(
-                        "system_updated", self.get_system_status().model_dump()
-                    )
+                    await self._remove_missing_test_chat(chat_id)
                     raise TestChatNotFoundError(str(exc)) from exc
                 except CookieExpiredError:
                     self._nudge_account_on_confirmed_cookie_expiry(account_id)
@@ -2329,7 +2332,7 @@ class MuseAccountService:
                 if not post_sess:
                     raise TestChatNotFoundError(chat_id)
                 if post_sess["state"] != TestChatState.ACTIVE.value or post_sess["expires_at"] <= time.time():
-                    raise TestChatInvalidStateError("Test chat closed or expired.")
+                    raise TestChatClosedError("Test chat closed or expired.")
 
                 msgs = self._project_test_chat_messages(
                     chat_id, raw_events, self._test_chat_prompts.get(chat_id)
@@ -2348,6 +2351,7 @@ class MuseAccountService:
                     expires_at=post_sess["expires_at"],
                     messages=msgs,
                     pending_approvals=approvals,
+                    approvals_available=raw_approvals is not None,
                 )
 
     async def decide_test_chat_approval(
@@ -2377,10 +2381,10 @@ class MuseAccountService:
                 if not sess:
                     raise TestChatNotFoundError(chat_id)
                 if sess["state"] != TestChatState.ACTIVE.value:
-                    raise TestChatInvalidStateError("Test chat is not active.")
+                    raise TestChatClosedError("Test chat is not active.")
                 now = time.time()
                 if sess["expires_at"] <= now:
-                    raise TestChatInvalidStateError("Test chat session expired.")
+                    raise TestChatClosedError("Test chat session expired.")
                 muse_session_id = (sess.get("muse_session_id") or "").strip()
                 if not muse_session_id:
                     raise TestChatInvalidStateError("Missing remote Muse session_id.")
@@ -2524,6 +2528,18 @@ class MuseAccountService:
         self._test_chat_streams[chat_id] = stop_event
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue(maxsize=256)
+        missing_session_cleanup: asyncio.Task[None] | None = None
+
+        async def _cleanup_missing_session() -> None:
+            async with self._runtime(account_id).lock:
+                await self._remove_missing_test_chat(chat_id)
+
+        def _mark_session_missing() -> None:
+            nonlocal missing_session_cleanup
+            # Finish cleanup even if the SSE client disconnects before consuming the error.
+            missing_session_cleanup = asyncio.create_task(_cleanup_missing_session())
+            self._active_test_chat_tasks.add(missing_session_cleanup)
+            missing_session_cleanup.add_done_callback(self._active_test_chat_tasks.discard)
 
         def _enqueue(item: tuple[str, dict[str, Any]] | None) -> None:
             if q.full():
@@ -2566,7 +2582,10 @@ class MuseAccountService:
                 self._nudge_account_on_confirmed_cookie_expiry(account_id)
                 _push("stream_error", {"reason": "cookie_expired"})
             except SessionNotFoundError:
-                _push("stream_error", {"reason": "session_not_found"})
+                try:
+                    loop.call_soon_threadsafe(_mark_session_missing)
+                except RuntimeError:
+                    pass
             except Exception as exc:
                 if not stop_event.is_set():
                     _push(
@@ -2587,7 +2606,7 @@ class MuseAccountService:
         thread.start()
 
         try:
-            while not stop_event.is_set():
+            while not stop_event.is_set() and missing_session_cleanup is None:
                 if is_disconnected is not None and await is_disconnected():
                     break
                 latest = self.db.get_test_chat_session(chat_id)
@@ -2600,11 +2619,16 @@ class MuseAccountService:
                         break
                     yield ": ping\n\n"
                     continue
+                if stop_event.is_set() or missing_session_cleanup is not None:
+                    break
                 if item is None:
                     yield 'event: stream_end\ndata: {"reason":"closed"}\n\n'
                     break
                 ev_name, payload = item
                 yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if missing_session_cleanup is not None and not stop_event.is_set():
+                await asyncio.shield(missing_session_cleanup)
+                yield 'event: stream_error\ndata: {"reason":"session_not_found"}\n\n'
         finally:
             stop_event.set()
             if self._test_chat_streams.get(chat_id) is stop_event:
@@ -2650,12 +2674,14 @@ class MuseAccountService:
             except RuntimeError:
                 pass
 
-        def _on_chunk(data: bytes) -> None:
-            if stop_event.is_set() or not data:
+        def _enqueue(data: bytes | None) -> None:
+            if stop_event.is_set() or data == b"":
                 return
+            put = q.put(data)
             try:
-                fut = asyncio.run_coroutine_threadsafe(q.put(data), loop)
+                fut = asyncio.run_coroutine_threadsafe(put, loop)
             except RuntimeError:
+                put.close()
                 return
             while not stop_event.is_set():
                 try:
@@ -2677,7 +2703,7 @@ class MuseAccountService:
                     ref.path,
                     stop_event,
                     _on_headers,
-                    _on_chunk,
+                    _enqueue,
                     max_bytes=self._test_chat_media_max_bytes,
                     fallback_mime=ref.mime,
                 )
@@ -2692,8 +2718,8 @@ class MuseAccountService:
             finally:
                 try:
                     loop.call_soon_threadsafe(headers_ready.set)
-                    loop.call_soon_threadsafe(q.put_nowait, None)
-                except Exception:
+                    _enqueue(None)
+                except RuntimeError:
                     pass
 
         thread = threading.Thread(
@@ -2701,7 +2727,6 @@ class MuseAccountService:
             name=f"tc-media-{media_id[:8]}",
             daemon=True,
         )
-        thread.start()
 
         def _cleanup_registration() -> None:
             stop_event.set()
@@ -2712,6 +2737,7 @@ class MuseAccountService:
                     self._test_chat_media_streams.pop(chat_id, None)
 
         try:
+            thread.start()
             await asyncio.wait_for(headers_ready.wait(), timeout=20.0)
             if meta["err"] is not None:
                 raise meta["err"]
@@ -2741,16 +2767,30 @@ class MuseAccountService:
         if isinstance(meta.get("cl"), int) and meta["cl"] >= 0:
             resp_headers["Content-Length"] = str(meta["cl"])
 
+        def _session_active() -> bool:
+            latest = self.db.get_test_chat_session(chat_id)
+            return bool(
+                latest
+                and latest["state"] == TestChatState.ACTIVE.value
+                and latest["expires_at"] > time.time()
+            )
+
         async def _body_gen() -> AsyncIterator[bytes]:
             try:
                 while not stop_event.is_set():
                     if is_disconnected is not None and await is_disconnected():
                         break
-                    latest = self.db.get_test_chat_session(chat_id)
-                    if not latest or latest["state"] != TestChatState.ACTIVE.value:
+                    if not _session_active():
                         break
-                    chunk = await q.get()
+                    try:
+                        chunk = await asyncio.wait_for(q.get(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue  # Recheck stop/disconnect even if the worker is blocked upstream.
+                    if stop_event.is_set() or not _session_active():
+                        break
                     if chunk is None:
+                        if meta["err"] is not None:
+                            raise TransientGatewayError("Test Chat media stream interrupted")
                         break
                     yield chunk
             finally:
@@ -3010,7 +3050,10 @@ class MuseAccountService:
             cid = row["chat_id"]
             account_id = row["account_id"]
             acc_pre = self.db.get_account(account_id)
-            if not acc_pre or acc_pre["status"] == AccountStatus.COOKIE_EXPIRED.value:
+            if not acc_pre or (
+                acc_pre["status"] == AccountStatus.COOKIE_EXPIRED.value
+                and row["state"] != TestChatState.CLOSING_STARTING.value
+            ):
                 continue
 
             async with self.limiter.background_slot():
@@ -3018,6 +3061,7 @@ class MuseAccountService:
                     latest = self.db.get_test_chat_session(cid)
                     if not latest:
                         continue
+                    sid = (latest.get("muse_session_id") or "").strip()
                     if latest["state"] == TestChatState.ACTIVE.value:
                         if latest["expires_at"] > now:
                             continue
@@ -3033,13 +3077,32 @@ class MuseAccountService:
                         due_at = latest.get("next_cleanup_at")
                         if due_at is not None and due_at > now:
                             continue
+                    elif latest["state"] == TestChatState.CLOSING_STARTING.value:
+                        if latest["expires_at"] > now:
+                            continue
+                        # The account lock ensures no start is still writing the session ID.
+                        self._stop_test_chat_stream(cid)
+                        self._clear_test_chat_ram(cid)
+                        changed = True
+                        if not sid:
+                            self.db.update_test_chat_session(
+                                cid,
+                                {
+                                    "state": TestChatState.START_UNKNOWN.value,
+                                    "last_error_code": "START_UNKNOWN",
+                                    "next_cleanup_at": None,
+                                },
+                            )
+                            continue
+                        self.db.update_test_chat_session(
+                            cid, {"state": TestChatState.CLOSING.value, "next_cleanup_at": now}
+                        )
                     else:
                         continue
 
                     acc = self.db.get_account(account_id)
                     if not acc or acc["status"] == AccountStatus.COOKIE_EXPIRED.value:
                         continue
-                    sid = (latest.get("muse_session_id") or "").strip()
                     if not sid:
                         self.db.delete_test_chat_session(cid)
                         cleaned += 1
