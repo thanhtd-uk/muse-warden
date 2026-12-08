@@ -81,7 +81,7 @@ docker buildx build --platform linux/arm64 --load -t muse-warden:arm64 .
    ```
 
 ### Optional — Cloudflare WARP Sidecar for Datacenter IPs (Oracle Cloud)
-If `muse.ai/api/session` returns `unavailable` (`retryable`) or `/api/hatch/token` returns `401` from a datacenter IP, enable the self-contained WARP sidecar (`docker-compose.warp.yml`) or point `WARDEN_PROXY_URL` to a clean US/JP proxy in `.env`:
+If `muse.ai/api/session` returns `unavailable` (`retryable`) or `/api/hatch/token` returns `401` from a datacenter IP, enable the lightweight non-root `wireproxy` + `wgcf` pure-WireGuard WARP sidecar (`docker-compose.warp.yml`, `mem_limit: 64m`, zero `NET_ADMIN`, built-in `/readyz` + self-healing watchdog) or point `WARDEN_PROXY_URL` to a clean US/JP proxy in `.env`:
 ```ini
 COMPOSE_FILE=docker-compose.yml:docker-compose.warp.yml
 WARDEN_PROXY_URL=socks5h://warp:1080
