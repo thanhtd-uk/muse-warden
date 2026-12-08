@@ -116,10 +116,13 @@ def create_app(
     app.add_middleware(AdminAuthMiddleware, settings=cfg, jwks_fetcher=jwks_fetcher)
 
     @app.middleware("http")
-    async def _test_chat_no_store_headers(request: Request, call_next):
+    async def _cache_control_headers(request: Request, call_next):
         resp = await call_next(request)
-        if request.url.path.startswith("/api/test-chat"):
+        path = request.url.path
+        if path.startswith("/api/test-chat"):
             resp.headers["Cache-Control"] = "no-store"
+        elif path in ("/", "/static/app.js", "/static/styles.css"):
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
         return resp
 
     @app.exception_handler(RequestValidationError)

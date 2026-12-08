@@ -1687,6 +1687,7 @@ class MuseAccountService:
             timeout=_budget(10.0),
         )
         wake_steps = (3.0, 4.0, 6.0, 7.0)
+        refreshed_in_wake = False
         for wake_round, step in enumerate(wake_steps):
             rem_wake = wake_deadline - time.monotonic()
             if rem_wake <= 0.2:
@@ -1695,7 +1696,7 @@ class MuseAccountService:
             access_token, hatch_token, _, _ = await self._resolve_tokens(
                 row,
                 cookies,
-                force_refresh=(wake_round == 0),
+                force_refresh=False,
                 need_hatch=True,
                 target_vm_id=vm_id,
                 timeout=_budget(10.0),
@@ -1705,6 +1706,27 @@ class MuseAccountService:
                 res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
                 wake_ms = int((time.monotonic() - wake_start) * 1000)
                 return res, True, wake_ms
+            except GatewayUpgradeAuthError:
+                if refreshed_in_wake:
+                    raise
+                refreshed_in_wake = True
+                self.db.update_account(account_id, {"cached_tokens_enc": None})
+                access_token, hatch_token, _, _ = await self._resolve_tokens(
+                    row,
+                    cookies,
+                    force_refresh=True,
+                    need_hatch=True,
+                    target_vm_id=vm_id,
+                    timeout=_budget(10.0),
+                )
+                assert hatch_token is not None
+                try:
+                    res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+                    wake_ms = int((time.monotonic() - wake_start) * 1000)
+                    return res, True, wake_ms
+                except (VmSleepingError, GatewayWakeNeededError):
+                    if wake_round == len(wake_steps) - 1 or time.monotonic() >= wake_deadline:
+                        raise
             except (VmSleepingError, GatewayWakeNeededError):
                 if wake_round == len(wake_steps) - 1 or time.monotonic() >= wake_deadline:
                     raise

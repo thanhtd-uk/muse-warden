@@ -18,6 +18,7 @@ from muse_warden.models import AccountCreate, AccountStatus
 from muse_warden.models import TestChatState as _TestChatState
 from muse_warden.muse_client import (
     CookieExpiredError,
+    GatewayUpgradeAuthError,
     GatewayWakeNeededError,
     MuseClient,
     SendDeliveryUnknownError,
@@ -41,6 +42,7 @@ class StubChatClient:
         self.history_calls = []
         self.delete_calls = []
         self.wake_calls = []
+        self.hatch_calls = 0
         self.events_by_session: dict[str, list[dict]] = {}
         self.next_seq = 1
         self.start_behavior = None
@@ -57,6 +59,7 @@ class StubChatClient:
         return {"vm_id": self.vm_id}
 
     def fetch_hatch_token(self, cookies, access_token, vm_id, timeout=None):
+        self.hatch_calls += 1
         return self.hatch_token
 
     def wake_vm(self, cookies, access_token, vm_id, retry_count=0, timeout=None):
@@ -375,15 +378,40 @@ async def test_auto_wake_within_budget_and_delivery_unknown_never_replays(tmp_pa
             return sid
 
         stub.start_behavior = flaky_start
+        hatch_before_wake = stub.hatch_calls
         tc = await svc.create_test_chat(acc.id)
         res = await svc.send_test_chat_message(tc.chat_id, "ping after sleep")
         assert res.status == "sent"
         assert res.woke_vm is True
         assert res.wake_ms is not None and res.wake_ms >= 0
         assert len(stub.wake_calls) == 1
+        # Cached hatch_token is reused during wake without redundant auth/hatch calls
+        assert stub.hatch_calls == hatch_before_wake
         # Health timestamps & account_events remain probe-owned
         assert db.get_account(acc.id)["last_alive_at"] == orig_last_alive
         assert len(db.list_events(acc.id, limit=200)) == orig_events
+
+        # If GatewayUpgradeAuthError happens inside wake retry loop, refreshes token once and recovers
+        tc_auth = await svc.create_test_chat(acc.id)
+        auth_wake_attempts = 0
+
+        def wake_then_auth_err(vm_id, title, timeout):
+            nonlocal auth_wake_attempts
+            auth_wake_attempts += 1
+            if auth_wake_attempts == 1:
+                raise GatewayWakeNeededError("Refused WebSocket upgrade: 502")
+            if auth_wake_attempts == 2:
+                raise GatewayUpgradeAuthError("401 stale hatch")
+            sid = "sess-wake-auth-ok"
+            stub.events_by_session[sid] = []
+            return sid
+
+        stub.start_behavior = wake_then_auth_err
+        res_auth = await svc.send_test_chat_message(tc_auth.chat_id, "wake + auth retry")
+        assert res_auth.status == "sent"
+        assert res_auth.woke_vm is True
+        assert stub.hatch_calls == hatch_before_wake + 1
+        stub.start_behavior = None
 
         # 400 "message rejected" TransientGatewayError must NOT trigger token refresh + second send
         send_count_before_rej = len(stub.send_calls)
@@ -565,10 +593,20 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
     with TestClient(app) as client:
         ui = client.get("/")
         assert ui.status_code == 200
+        assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
+        assert "/static/styles.css?v=3" in ui.text
+        assert "/static/app.js?v=3" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
         assert "cdn.jsdelivr.net" not in ui.text
+
+        css_res = client.get("/static/styles.css")
+        assert css_res.status_code == 200
+        assert css_res.headers.get("cache-control") == "no-cache, must-revalidate"
+        js_res = client.get("/static/app.js")
+        assert js_res.status_code == 200
+        assert js_res.headers.get("cache-control") == "no-cache, must-revalidate"
 
         acc = client.post(
             "/api/accounts",

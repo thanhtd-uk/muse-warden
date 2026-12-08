@@ -734,6 +734,7 @@ document.addEventListener("alpine:init", () => {
             this.chatState.inFollowUp = false;
           }
         }
+        nextDelay = this.chatState.inFollowUp ? 2000 : 1200;
       } catch (err) {
         if (myGen !== this.chatState.gen || !this.chatState.open) return;
         const st = err.status || 0;
