@@ -465,6 +465,10 @@ button.ghost-btn:hover {
 }
 
 .chat-text {
+  word-break: break-word;
+}
+
+.chat-text-body {
   white-space: pre-wrap;
   word-break: break-word;
 }

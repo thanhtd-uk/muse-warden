@@ -1133,8 +1133,8 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=6" in ui.text
-        assert "/static/app.js?v=6" in ui.text
+        assert "/static/styles.css?v=7" in ui.text
+        assert "/static/app.js?v=7" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
         assert "Approval required" in ui.text
@@ -1143,6 +1143,9 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         assert "chat-reactions" in ui.text
         assert "chat-media-wrap" in ui.text
         assert "loadChatMediaBlob" in ui.text
+        assert ':disabled="isMediaLoading(item.media_id)"' in ui.text
+        assert ':disabled="chatState.mediaBlobs[item.media_id]?.loading"' not in ui.text
+        assert 'class="chat-text-body"' in ui.text
         assert ':disabled="isBusy(acc.id)"' in ui.text
         assert "cdn.jsdelivr.net" not in ui.text
 
@@ -1289,7 +1292,7 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
                                 {"path": "sandbox://workspace/chart.png", "label": "chart.png", "mime": "image/png", "byte_len": 11},
                             ],
                             "videos": [
-                                {"path": "sandbox://workspace/clip.mp4", "label": "clip.mp4", "mime": "video/mp4", "byte_len": 15},
+                                {"path": "sandbox://workspace/clip.mp4", "label": "video bất kì", "mime": "video/mp4", "byte_len": 15},
                             ],
                         },
                     },
@@ -1337,7 +1340,7 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         all_media = [item for m in h_msgs for item in m.get("media", [])]
         assert [(x["kind"], x["label"]) for x in all_media] == [
             ("image", "chart.png"),
-            ("video", "clip.mp4"),
+            ("video", "video bất kì"),
             ("audio", "voice.mp3"),
         ]
         all_cards = [c for m in h_msgs for c in m.get("cards", [])]
@@ -1363,7 +1366,7 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
 
         r_dl = client.get(all_media[1]["url"] + "?download=1")
         assert r_dl.status_code == 200
-        assert r_dl.headers.get("content-disposition", "").startswith("attachment;")
+        assert r_dl.headers.get("content-disposition", "") == 'attachment; filename="video_b_t_k.mp4"'
 
         assert client.get(f"/api/test-chat/{chat_id}/media/doesnotexist").status_code == 404
 

@@ -597,6 +597,18 @@ document.addEventListener("alpine:init", () => {
       return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     },
 
+    isMediaLoading(mediaId) {
+      return Boolean(this.chatState.mediaBlobs[mediaId]?.loading);
+    },
+
+    mediaBlobUrl(mediaId) {
+      return this.chatState.mediaBlobs[mediaId]?.url || "";
+    },
+
+    mediaBlobError(mediaId) {
+      return this.chatState.mediaBlobs[mediaId]?.error || "";
+    },
+
     revokeChatMediaBlobs() {
       const blobs = this.chatState.mediaBlobs || {};
       for (const entry of Object.values(blobs)) {

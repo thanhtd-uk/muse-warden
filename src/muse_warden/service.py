@@ -2723,6 +2723,12 @@ class MuseAccountService:
             str(meta.get("ct") or ""), ref.label or ref.path
         )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", ref.label or "media").strip("._") or "media"
+        if not os.path.splitext(safe_name)[1]:
+            path_ext = os.path.splitext(ref.path.split("?", 1)[0])[1].lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,8}", path_ext):
+                path_ext = mimetypes.guess_extension(safe_ct) or ""
+            if path_ext and re.fullmatch(r"\.[a-z0-9]{1,8}", path_ext):
+                safe_name = f"{safe_name}{path_ext}"
         disp = "attachment" if (download or not inline_allowed) else "inline"
         resp_headers: dict[str, str] = {
             "Content-Type": safe_ct,
