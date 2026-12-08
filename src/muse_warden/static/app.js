@@ -71,6 +71,7 @@ document.addEventListener("alpine:init", () => {
       deliveryUnknown: false,
       cookieExpired: false,
       waitingReply: false,
+      inFollowUp: false,
       waitStartedAt: 0,
       lastHistoryChangeAt: 0,
       lastSignature: "",
@@ -406,6 +407,16 @@ document.addEventListener("alpine:init", () => {
       return Math.max(0, Math.floor((this.chatState.nowTick - this.chatState.waitStartedAt) / 1000));
     },
 
+    get chatInFollowUpWindow() {
+      return Boolean(this.chatState.waitingReply && this.chatState.inFollowUp);
+    },
+
+    fmtMsgTime(atMs) {
+      if (!atMs) return "";
+      const d = new Date(atMs);
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    },
+
     get chatDisplayMessages() {
       const server = this.chatState.serverMessages || [];
       const out = server.map((m, idx) => ({
@@ -459,6 +470,7 @@ document.addEventListener("alpine:init", () => {
         deliveryUnknown: false,
         cookieExpired: false,
         waitingReply: false,
+        inFollowUp: false,
         waitStartedAt: 0,
         lastHistoryChangeAt: 0,
         lastSignature: "",
@@ -595,6 +607,7 @@ document.addEventListener("alpine:init", () => {
             }
             nextItem.status = "sent";
             this.chatState.waitingReply = true;
+            this.chatState.inFollowUp = false;
             this.chatState.waitStartedAt = Date.now();
             this.chatState.lastHistoryChangeAt = Date.now();
             this.ensureChatTickTimer();
@@ -711,11 +724,14 @@ document.addEventListener("alpine:init", () => {
         }
         const quietMs = Date.now() - (this.chatState.lastHistoryChangeAt || Date.now());
         const waitMs = Date.now() - (this.chatState.waitStartedAt || Date.now());
+        this.chatState.inFollowUp = Boolean(hasFinalReplyAfterUser && !hasOpenDraft);
         if (!manual && this.chatState.waitingReply) {
-          if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 20000) {
+          if (hasFinalReplyAfterUser && !hasOpenDraft && quietMs >= 10000) {
             this.chatState.waitingReply = false;
+            this.chatState.inFollowUp = false;
           } else if (waitMs >= 60000 && !hasOpenDraft) {
             this.chatState.waitingReply = false;
+            this.chatState.inFollowUp = false;
           }
         }
       } catch (err) {
