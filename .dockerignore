@@ -15,3 +15,4 @@ vendor/muse-cli/assets
 vendor/muse-cli/tests
 vendor/muse-cli/src/muse_cli/tui
 vendor/muse-cli/AGENTS.md
+scripts

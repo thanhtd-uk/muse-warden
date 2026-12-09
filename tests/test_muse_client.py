@@ -183,10 +183,11 @@ def test_ws_upgrade_502_maps_to_gateway_wake_needed_error(monkeypatch):
 def test_proxy_wss_modes_always_hybrid_direct(monkeypatch):
     calls = []
 
-    class FakeDirectGw:
-        def __init__(self, *_a, **_kw):
-            calls.append(("direct", None))
-            if direct_exc is not None:
+    class FakeWardenGw:
+        def __init__(self, *, vm_id, hatch_token, proxy_url=None, timeout=20.0):
+            mode_tag = ("proxied", proxy_url) if proxy_url else ("direct", None)
+            calls.append((mode_tag[0], mode_tag[1], timeout))
+            if not proxy_url and direct_exc is not None:
                 raise direct_exc
 
         def call_json(self, method, **_kw):
@@ -195,51 +196,40 @@ def test_proxy_wss_modes_always_hybrid_direct(monkeypatch):
         def close(self):
             pass
 
-    class FakeProxiedGw:
-        def __init__(self, *, vm_id, hatch_token, proxy_url, timeout=20.0):
-            calls.append(("proxied", proxy_url))
-
-        def call_json(self, method, **_kw):
-            return {"ok": method}
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(muse_client, "Gateway", FakeDirectGw)
-    monkeypatch.setattr(muse_client, "_ProxiedGateway", FakeProxiedGw)
+    monkeypatch.setattr(muse_client, "Gateway", FakeWardenGw)
 
     # Default mode is hybrid
     assert MuseClient(proxy_url="socks5h://warp:1080").proxy_wss_mode == "hybrid"
 
-    # 1. always mode routes WSS through _ProxiedGateway
+    # 1. always mode routes WSS through proxy with timeout forwarded
     direct_exc = None
     calls.clear()
-    MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="always").probe_gateway(
+    MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="always", gateway_timeout_sec=12.5).probe_gateway(
         "hatch_sess=x", "vm-1", "at", "ht"
     )
-    assert calls == [("proxied", "socks5h://warp:1080")]
+    assert calls == [("proxied", "socks5h://warp:1080", 12.5)]
 
-    # 2. direct mode never calls _ProxiedGateway even when proxy_url is set
+    # 2. direct mode never uses proxy even when proxy_url is set (and still honors timeout)
     calls.clear()
-    MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="direct").probe_gateway(
+    MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="direct", gateway_timeout_sec=9.0).probe_gateway(
         "hatch_sess=x", "vm-1", "at", "ht"
     )
-    assert calls == [("direct", None)]
+    assert calls == [("direct", None, 9.0)]
 
     # 3. hybrid mode stays direct when direct succeeds
     calls.clear()
     MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="hybrid").probe_gateway(
         "hatch_sess=x", "vm-1", "at", "ht"
     )
-    assert calls == [("direct", None)]
+    assert calls == [("direct", None, 20.0)]
 
-    # 4. hybrid mode falls back to _ProxiedGateway on WS 401 upgrade rejection
+    # 4. hybrid mode falls back to proxy on WS 401 upgrade rejection
     calls.clear()
     direct_exc = RuntimeError("Failed to perform, curl: (22) Refused WebSocket upgrade: 401.")
     MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="hybrid").probe_gateway(
         "hatch_sess=x", "vm-1", "at", "ht"
     )
-    assert calls == [("direct", None), ("proxied", "socks5h://warp:1080")]
+    assert calls == [("direct", None, 20.0), ("proxied", "socks5h://warp:1080", 20.0)]
 
     # 5. hybrid mode does NOT fall back on WS 502 (VM sleeping)
     calls.clear()
@@ -248,7 +238,7 @@ def test_proxy_wss_modes_always_hybrid_direct(monkeypatch):
         MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="hybrid").probe_gateway(
             "hatch_sess=x", "vm-1", "at", "ht"
         )
-    assert calls == [("direct", None)]
+    assert calls == [("direct", None, 20.0)]
 
 
 def test_proxied_gateway_forwards_proxy_to_websocket_and_sanitize_error_redacts_creds(monkeypatch):
@@ -270,6 +260,7 @@ def test_proxied_gateway_forwards_proxy_to_websocket_and_sanitize_error_redacts_
         client.probe_gateway("hatch_sess=x", "vm-1", "at", "ht")
 
     assert len(connect_calls) == 1
+    assert "app_id=hatch-web" in connect_calls[0][0]
     assert connect_calls[0][1]["proxy"] == "socks5h://alice:s3cr3t@warp:1080"
     assert connect_calls[0][1]["verify"] is True
     assert "s3cr3t" not in str(exc_info.value)
@@ -278,3 +269,63 @@ def test_proxied_gateway_forwards_proxy_to_websocket_and_sanitize_error_redacts_
         sanitize_error("proxy http://user:pw123@1.2.3.4:8080 error")
         == "proxy http://[REDACTED]@1.2.3.4:8080 error"
     )
+
+
+def test_open_gateway_maps_gateway_error_502_and_401_hybrid_fallback(monkeypatch):
+    from curl_cffi import CurlECode, CurlOpt
+    from curl_cffi.requests.exceptions import CurlError
+    from muse_cli import gateway as upstream_gw
+
+    calls = []
+
+    class FakeDirectGw502:
+        def __init__(self, *, vm_id, hatch_token, proxy_url=None, timeout=20.0):
+            raise GatewayError(502, {"error": "sleeping"})
+
+    monkeypatch.setattr(muse_client, "Gateway", FakeDirectGw502)
+    with pytest.raises(GatewayWakeNeededError):
+        MuseClient().probe_gateway("hatch_sess=x", "vm-1", "at", "ht")
+
+    class FakeWardenGw401Fallback:
+        def __init__(self, *, vm_id, hatch_token, proxy_url=None, timeout=20.0):
+            if not proxy_url:
+                calls.append(("direct_401", timeout))
+                raise GatewayError(401, {"error": "rejected"})
+            calls.append(("proxied_ok", proxy_url, timeout))
+
+        def call_json(self, method, **_kw):
+            return {"ok": method}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(muse_client, "Gateway", FakeWardenGw401Fallback)
+    res = MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="hybrid", gateway_timeout_sec=11.0).probe_gateway(
+        "hatch_sess=x", "vm-1", "at", "ht"
+    )
+    assert res["health"] == {"ok": "chat.unread_count"}
+    assert calls == [("direct_401", 11.0), ("proxied_ok", "socks5h://warp:1080", 11.0)]
+
+    # Restore real _WardenGateway and prove direct WS 502 NEVER triggers upstream wake_vm
+    # and respects explicit timeout
+    monkeypatch.undo()
+    wake_called = []
+    monkeypatch.setattr(upstream_gw, "wake_vm", lambda *_a, **_kw: wake_called.append(True))
+
+    observed_timeout = []
+
+    class FakeWS502:
+        def connect(self, url, **kwargs):
+            observed_timeout.append(kwargs.get("timeout"))
+            hdr_fn = kwargs["curl_options"][CurlOpt.HEADERFUNCTION]
+            hdr_fn(b"HTTP/1.1 502 Bad Gateway\r\n")
+            raise CurlError("upgrade failed", code=CurlECode.HTTP_RETURNED_ERROR)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(muse_client, "WebSocket", FakeWS502)
+    with pytest.raises(GatewayWakeNeededError):
+        MuseClient(gateway_timeout_sec=7.5).probe_gateway("hatch_sess=x", "vm-1", "at", "ht")
+    assert wake_called == []
+    assert observed_timeout and 6.0 <= observed_timeout[0] <= 7.5

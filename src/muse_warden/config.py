@@ -114,6 +114,20 @@ class Settings(BaseSettings):
         default=60.0, alias="WARDEN_TEST_CHAT_SEND_BUDGET_SEC", ge=15.0, le=90.0
     )
 
+    # Ephemeral Test Call (Cosmos WebRTC)
+    warden_test_call_heartbeat_interval_sec: int = Field(
+        default=20, alias="WARDEN_TEST_CALL_HEARTBEAT_INTERVAL_SEC", ge=5, le=60
+    )
+    warden_test_call_heartbeat_ttl_sec: int = Field(
+        default=180, alias="WARDEN_TEST_CALL_HEARTBEAT_TTL_SEC", ge=45, le=600
+    )
+    warden_test_call_max_duration_sec: int = Field(
+        default=1800, alias="WARDEN_TEST_CALL_MAX_DURATION_SEC", ge=60, le=7200
+    )
+    warden_test_call_max_concurrent: int = Field(
+        default=3, alias="WARDEN_TEST_CALL_MAX_CONCURRENT", ge=1, le=10
+    )
+
     # Push Alerting (optional)
     warden_alert_webhook_url: str = Field(default="", alias="WARDEN_ALERT_WEBHOOK_URL")
     warden_alert_provider: Literal["auto", "lark", "telegram", "generic"] = Field(
@@ -182,6 +196,15 @@ class Settings(BaseSettings):
                     "WARDEN_AUTH_MODE=basic requires WARDEN_BASIC_PASSWORD_HASH "
                     "generated via `python -m muse_warden hash-password`."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_test_call_settings(self) -> "Settings":
+        if self.warden_test_call_heartbeat_interval_sec >= self.warden_test_call_heartbeat_ttl_sec:
+            raise ValueError(
+                "WARDEN_TEST_CALL_HEARTBEAT_INTERVAL_SEC must be strictly less than "
+                "WARDEN_TEST_CALL_HEARTBEAT_TTL_SEC."
+            )
         return self
 
     @property

@@ -67,6 +67,10 @@ class ProbeScheduler:
             await self.service.sweep_test_chat_sessions()
         except Exception:
             logger.exception("Unhandled error sweeping test chat sessions")
+        try:
+            await self.service.sweep_test_voice_calls()
+        except Exception:
+            logger.exception("Unhandled error sweeping test voice calls")
 
     async def _run_one(self, account_id: str, permit_id: int | None = None) -> None:
         try:

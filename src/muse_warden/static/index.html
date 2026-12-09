@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=10"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -22,7 +22,9 @@
       <div class="actions">
         <span class="badge" :class="'badge-' + system.circuit_state" x-text="'CB: ' + system.circuit_state"></span>
         <span class="badge badge-WAKING" x-show="system.test_chat_pending_cleanup > 0" x-text="'Pending chat cleanup: ' + system.test_chat_pending_cleanup"></span>
+        <span class="badge badge-WAKING" x-show="system.test_call_pending_cleanup > 0" x-text="'Pending call cleanup: ' + system.test_call_pending_cleanup"></span>
         <button @click="openTestChat(null)">Test Chat</button>
+        <button @click="openTestCall(null)">Test Call</button>
         <button class="primary" @click="openAdd()">+ Add Account</button>
         <button @click="openBulk()">Bulk Import</button>
         <template x-if="!system.wake_all.running">
@@ -118,6 +120,7 @@
               <td>
                 <div class="row-actions">
                   <button class="sm" x-show="acc.status === 'ALIVE'" :disabled="isBusy(acc.id)" @click="openTestChat(acc)">Chat</button>
+                  <button class="sm" x-show="acc.status === 'ALIVE'" :disabled="isBusy(acc.id)" @click="openTestCall(acc)">Call</button>
                   <button class="sm primary" :disabled="isBusy(acc.id)" @click="runAction(acc, 'wake')">Wake</button>
                   <button class="sm" :disabled="isBusy(acc.id)" @click="runAction(acc, 'probe')">Probe</button>
                   <button class="sm" @click="openCookie(acc)">Cookie</button>
@@ -574,6 +577,176 @@
           <button class="sm ghost-btn" type="button" :disabled="!chatActive || !chatState.chatId || chatState.pollInFlight" @click="pollChatHistory(true)">Refresh</button>
           <button class="primary sm" type="button" :disabled="!canComposeTestChat || !chatState.draft.trim()" @click="enqueueChatMessage()">Send</button>
         </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Ephemeral Test Call Right Drawer (no backdrop close!) -->
+  <div class="drawer-backdrop" x-show="callState.open">
+    <aside class="drawer" role="dialog" aria-label="Ephemeral Test Call">
+      <div class="drawer-header">
+        <div class="drawer-title">
+          <div class="drawer-title-row">
+            <strong x-text="callAccount ? callAccount.name : 'Test Call'"></strong>
+            <span class="mono muted" x-show="callAccount" x-text="callAccount?.id"></span>
+            <span class="badge" x-show="callAccount" :class="'badge-' + (callAccount?.status || 'NEW')" x-text="callAccount?.status"></span>
+          </div>
+        </div>
+        <div>
+          <template x-if="!callHasRemoteSession">
+            <button class="sm" :disabled="callState.ending" @click="closeCleanCallDrawer()">Close</button>
+          </template>
+          <template x-if="callHasRemoteSession">
+            <button
+              class="sm danger"
+              :disabled="callState.ending"
+              @click="endTestCall(false)"
+              x-text="callState.ending ? 'Ending…' : (callState.isolatedSession ? 'Hang Up &amp; Delete' : 'Hang Up')"
+            ></button>
+          </template>
+        </div>
+      </div>
+
+      <div class="drawer-subbar">
+        <span>
+          <span x-text="callState.isolatedSession ? 'Isolated side call' : 'Main-chat call'"></span>
+          <span x-show="callState.isolatedSession"> &middot; deleted on hang up</span>
+          <span class="mono" x-show="callState.museSessionId" :title="callState.museSessionId || ''" x-text="' · ' + (callState.museSessionId ? callState.museSessionId.slice(0, 8) + '…' : '')"></span>
+        </span>
+        <div class="drawer-pills">
+          <span class="pill-info mono" x-show="callState.phase === 'live' || callState.phase === 'connecting' || callState.elapsedSec > 0" x-text="callDurationFormatted"></span>
+          <span class="pill-info" x-show="callState.lastWakeMs !== null" x-text="'⚡ Auto-woke ' + (callState.lastWakeMs / 1000).toFixed(1) + 's'"></span>
+          <span role="status" x-show="callState.pendingCleanupMsg" x-text="callState.pendingCleanupMsg"></span>
+          <div class="drawer-pills" x-show="callState.cleanupDeferred" role="group" aria-label="Deferred call cleanup">
+            <button class="sm" type="button" :disabled="callState.ending" @click="endTestCall(false)">Retry Cleanup</button>
+            <button class="sm danger" type="button" :disabled="callState.ending"
+              x-show="callState.cleanupDeferredState === 'start_unknown'" @click="endTestCall(true)"
+              title="Remove the local test call record">Force Dismiss</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="drawer-picker" x-show="callActive && !callHasRemoteSession && callState.phase === 'idle'">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <label class="muted">ALIVE Account (<span x-text="aliveAccounts.length"></span>)</label>
+          <input type="text" style="width:170px; padding:4px 8px; font-size:12px;" placeholder="Filter ALIVE..." x-model="callState.pickerSearch" />
+        </div>
+        <template x-if="aliveAccounts.length === 0">
+          <div class="error-box" style="margin-top:8px; margin-bottom:0;">
+            No ALIVE accounts right now. Wake an account first, then open Test Call.
+          </div>
+        </template>
+        <template x-if="aliveAccounts.length > 0">
+          <select x-model="callState.accountId" @change="onCallAccountPicked()">
+            <option value="">-- Select an ALIVE account --</option>
+            <template x-for="acc in filteredCallAliveAccounts" :key="'call-acc-' + acc.id">
+              <option :value="acc.id" x-text="acc.name + ' (' + acc.id + ')'"></option>
+            </template>
+          </select>
+        </template>
+      </div>
+
+      <div class="drawer-transcript">
+        <div class="error-box" x-show="!callState.secureContext">
+          Microphone access requires a Secure Context (HTTPS via Cloudflare Tunnel or <code>http://127.0.0.1</code> / <code>localhost</code>).
+        </div>
+        <div class="error-box" x-show="callState.errorMsg" x-text="callState.errorMsg"></div>
+        <div class="warn-box" x-show="callState.accountId && !callState.isolatedSession">
+          Isolated side chat is OFF: this voice call may appear in the account's main chat history.
+        </div>
+        <div class="warn-box" x-show="callState.gatewayAlive === false">
+          Signaling WebSocket check failed during call; Cosmos may drop audio if connection cannot recover.
+        </div>
+        <div class="warn-box" x-show="callState.opusPt !== null && !callState.opusPtMatchesCosmos">
+          Browser offered Opus payload type <span class="mono" x-text="callState.opusPt"></span> (Cosmos uses 111). Chromium-based browsers are recommended if inbound audio is silent.
+        </div>
+
+        <div class="call-stage" x-show="callState.accountId">
+          <div class="call-stage-head">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span class="badge" :class="callPhaseBadgeClass" x-text="callPhaseLabel"></span>
+              <span class="mono muted" x-show="callState.capabilitiesLoading">Checking voice…</span>
+              <span class="pill-info" x-show="!callState.capabilitiesLoading && callState.capabilities?.cosmos_enabled" x-text="'Cosmos Ready' + (callState.activeVoiceName ? ' · ' + callState.activeVoiceName : '')"></span>
+              <span class="badge badge-ERROR" x-show="!callState.capabilitiesLoading && callState.capabilities && !callState.capabilities.cosmos_enabled">Cosmos Voice Unavailable</span>
+            </div>
+            <button class="sm ghost-btn" type="button" :disabled="callState.capabilitiesLoading || callHasRemoteSession" @click="checkCallCapabilities()">Refresh</button>
+          </div>
+
+          <div class="call-options">
+            <label class="checkbox-row" style="margin-bottom:4px;">
+              <input type="checkbox" x-model="callState.isolatedSession" :disabled="callHasRemoteSession || callState.phase !== 'idle'" />
+              <span>Isolated side chat (delete on hang up)</span>
+            </label>
+            <div class="field" style="margin-bottom:0;">
+              <label>Microphone</label>
+              <select x-model="callState.selectedMicId" :disabled="callHasRemoteSession || callState.phase !== 'idle'">
+                <option value="">Default microphone</option>
+                <template x-for="mic in callState.mics" :key="mic.deviceId">
+                  <option :value="mic.deviceId" x-text="mic.label"></option>
+                </template>
+              </select>
+            </div>
+          </div>
+
+          <div class="call-meter-row">
+            <span class="mono muted">Mic</span>
+            <div class="call-meter-wrap">
+              <div class="call-meter-bar" :style="`width: ${callState.micLevelPct}%`"></div>
+            </div>
+            <span class="mono muted" x-text="callState.muted ? 'MUTED' : callState.micLevelPct + '%'"></span>
+          </div>
+
+          <div class="call-controls">
+            <button
+              class="primary"
+              type="button"
+              x-show="!callHasRemoteSession && (callState.phase === 'idle' || callState.phase === 'error')"
+              :disabled="!callCanStart"
+              @click="startTestCall()"
+            >Start Call</button>
+            <button
+              type="button"
+              x-show="callState.phase === 'live' || callState.phase === 'connecting'"
+              :disabled="!callState.hasLocalMic"
+              @click="toggleCallMute()"
+              x-text="callState.muted ? 'Unmute Mic' : 'Mute Mic'"
+            ></button>
+            <button
+              class="danger"
+              type="button"
+              x-show="callHasRemoteSession || callState.phase === 'starting' || callState.phase === 'connecting' || callState.phase === 'live'"
+              :disabled="callState.ending"
+              @click="endTestCall(false)"
+              x-text="callState.ending ? 'Ending…' : (callState.isolatedSession ? 'Hang Up &amp; Delete' : 'Hang Up')"
+            ></button>
+            <button
+              class="primary"
+              type="button"
+              x-show="callState.needsAudioTap"
+              @click="enableCallAudio()"
+            >Click to Enable Audio</button>
+          </div>
+        </div>
+
+        <div class="chat-empty" x-show="!callState.accountId">
+          Select an ALIVE account above to start a real-time Cosmos voice test call.
+        </div>
+
+        <div class="call-diag-box" x-show="callState.accountId">
+          <button class="chat-timeline-toggle" type="button" @click="callState.showDiagnostics = !callState.showDiagnostics">
+            <span class="chat-timeline-left">
+              <span class="mono" x-text="'ICE: ' + callState.iceState + ' · DTLS: ' + callState.dtlsState + ' · PC: ' + callState.pcState"></span>
+            </span>
+            <span class="muted" x-text="callState.showDiagnostics ? '▾ Diagnostics' : '▸ Diagnostics'"></span>
+          </button>
+          <div class="call-diag-grid" x-show="callState.showDiagnostics">
+            <div class="call-diag-kv"><div class="k">Selected Pair</div><div class="v mono" x-text="callState.stats.pair || '—'"></div></div>
+            <div class="call-diag-kv"><div class="k">RTT / Jitter</div><div class="v mono" x-text="callState.stats.rttJitter || '—'"></div></div>
+            <div class="call-diag-kv"><div class="k">STUN (req / resp / consent)</div><div class="v mono" x-text="callState.stats.stun || '—'"></div></div>
+            <div class="call-diag-kv"><div class="k">Audio In / Out</div><div class="v mono" x-text="callState.stats.rtp || '—'"></div></div>
+          </div>
+        </div>
+        <audio x-ref="callRemoteAudio" autoplay playsinline></audio>
       </div>
     </aside>
   </div>

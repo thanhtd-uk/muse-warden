@@ -105,3 +105,53 @@ In `hybrid` mode, newly minted `hatch_token`s activate cleanly through WARP (~56
    - Verify `https://muse-warden.example.com/healthz` returns `ok` (if Access rule excludes `/healthz`, or returns `ok` once authenticated).
 4. **Persistence check**:
    - Add 1 test account, run `docker compose restart muse-warden`, reload UI -> account remains intact.
+
+---
+
+## 5. Upgrading & Verifying Ephemeral Test Call on Oracle ARM64 VPS (`v0.2.0`)
+
+1. **Take a hot SQLite WAL backup before pulling/rebuilding** (per Section 2):
+   ```bash
+   cd /opt/muse-warden
+   mkdir -p ./backups
+   docker exec muse-warden python -c "
+   import sqlite3
+   src = sqlite3.connect('/data/warden.db')
+   dst = sqlite3.connect('/data/warden-backup.db')
+   with dst:
+       src.backup(dst)
+   src.close(); dst.close()
+   "
+   mv ./data/warden-backup.db "./backups/warden-pre-v0.2.0-$(date +%F-%H%M).db"
+   ```
+2. **Pull release & sync `vendor/muse-cli` submodule (`v0.3.31`)**:
+   ```bash
+   git fetch --tags origin
+   git checkout main && git pull --ff-only
+   git submodule update --init --recursive
+   git -C vendor/muse-cli log -n 1 --oneline
+   ```
+3. **Optional `.env` Test Call tuning** (all have safe defaults in `config.py`):
+   - `WARDEN_TEST_CALL_HEARTBEAT_INTERVAL_SEC=20` (must remain `< WARDEN_TEST_CALL_HEARTBEAT_TTL_SEC`)
+   - `WARDEN_TEST_CALL_HEARTBEAT_TTL_SEC=180`
+   - `WARDEN_TEST_CALL_MAX_DURATION_SEC=1800`
+   - `WARDEN_TEST_CALL_MAX_CONCURRENT=3`
+4. **Rebuild & start on ARM64** (automatically uses `docker-compose.warp.yml` if `COMPOSE_FILE` is set in `.env`; SQLite creates `test_voice_calls` table automatically on startup):
+   ```bash
+   docker compose up --build -d
+   docker compose logs --tail=60 -f muse-warden
+   ```
+5. **Ephemeral Test Call Verification (Tunnel HTTPS + Split-Egress)**:
+   - Open the Cloudflare Access HTTPS URL in Chromium (`window.isSecureContext === true`) and check one `ALIVE` account via **Call -> Check Capabilities**.
+   - **Autoplay & two-way audio**: Click **Start Call** and verify `Live` state (`PC: connected`, `ICE: connected`, `DTLS: connected`) and audio playback without requiring the fallback tap button.
+   - **Split-egress media & latency check**: Verify inside **Diagnostics** that the selected pair routes directly from your browser to Cosmos EdgeRay (`:3478` UDP primary, or TCP passive fallback on UDP-restricted networks) with acceptable RTT/jitter (remember VPS handles signaling/WARP while your browser handles RTP directly to EdgeRay).
+   - **Keepalive >60s**: Hold the call past `01:15` and verify STUN consent counters keep climbing without dropping audio.
+   - **Tab reload/close & Main Chat isolation**: Reload tab (`F5`) mid-call, confirm `Pending call cleanup` returns to `0`, and verify via **Test Chat** (or `muse.ai`) that main chat has zero leaked call transcript or leftover side chat.
+6. **Rollback (if needed)**:
+   ```bash
+   docker compose down
+   git checkout <previous-commit-or-tag>
+   git submodule update --init --recursive
+   cp ./backups/warden-pre-v0.2.0-<timestamp>.db ./data/warden.db
+   docker compose up --build -d
+   ```

@@ -884,3 +884,99 @@ button.ghost-btn:hover {
     width: 100vw;
   }
 }
+
+/* -- Test Call Drawer Controls & Diagnostics -- */
+
+.warn-box {
+  background: #9e6a0322;
+  border: 1px solid #d2992266;
+  color: #e3b341;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.call-stage {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.call-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.call-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.call-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-meter-wrap {
+  flex: 1;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.call-meter-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #238636, #58a6ff);
+  transition: width 80ms linear;
+}
+
+.call-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.call-diag-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #131922;
+  overflow: hidden;
+}
+
+.call-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 12px 12px;
+  border-top: 1px solid #222933;
+}
+
+.call-diag-kv {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  min-width: 0;
+}
+
+.call-diag-kv .k {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.call-diag-kv .v {
+  font-size: 11.5px;
+  margin-top: 2px;
+  word-break: break-word;
+}

@@ -27,6 +27,13 @@ from .models import (
     BulkImportResult,
     CookieUpdate,
     SystemStatusPublic,
+    TestCallCapabilitiesResponse,
+    TestCallEndResponse,
+    TestCallHeartbeatResponse,
+    TestCallStartRequest,
+    TestCallStartResponse,
+    TestCallState,
+    TestCallStatusResponse,
     TestChatApprovalDecideRequest,
     TestChatApprovalDecideResponse,
     TestChatCloseResponse,
@@ -52,12 +59,18 @@ from .scheduler import ProbeScheduler
 from .service import (
     AccountNotFoundError,
     MuseAccountService,
+    TestCallCleanupPendingError,
+    TestCallConflictError,
+    TestCallInvalidStateError,
+    TestCallNotFoundError,
+    TestCallStartUnknownError,
     TestChatCleanupPendingError,
     TestChatClosedError,
     TestChatInvalidStateError,
     TestChatNotFoundError,
 )
 from .sse import EventBroker
+from .voice_protocol import VoiceProtocolError
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -107,6 +120,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         service.startup_recover_test_chats()
+        service.startup_recover_test_calls()
         if enable_scheduler:
             scheduler.start()
         try:
@@ -130,7 +144,7 @@ def create_app(
     async def _cache_control_headers(request: Request, call_next):
         resp = await call_next(request)
         path = request.url.path
-        if path.startswith("/api/test-chat"):
+        if path.startswith("/api/test-chat") or path.startswith("/api/test-call"):
             resp.headers["Cache-Control"] = "no-store"
         elif path in ("/", "/static/app.js", "/static/styles.css"):
             resp.headers["Cache-Control"] = "no-cache, must-revalidate"
@@ -140,9 +154,11 @@ def create_app(
     async def _sanitized_validation_handler(
         request: Request, exc: RequestValidationError
     ) -> Response:
-        if request.url.path.startswith("/api/test-chat"):
+        if request.url.path.startswith("/api/test-chat") or request.url.path.startswith(
+            "/api/test-call"
+        ):
             return JSONResponse(
-                {"detail": "Invalid test chat request."},
+                {"detail": "Invalid test session request."},
                 status_code=422,
                 headers={"Cache-Control": "no-store"},
             )
@@ -217,7 +233,7 @@ def create_app(
     async def delete_account(account_id: str) -> dict[str, Any]:
         try:
             deleted = await service.delete_account(account_id)
-        except TestChatCleanupPendingError as exc:
+        except (TestChatCleanupPendingError, TestCallCleanupPendingError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail="Account not found")
@@ -428,6 +444,134 @@ def create_app(
             status_code=200 if res.deleted else 202,
             headers={"Cache-Control": "no-store"},
         )
+
+    # -- Ephemeral Test Call (Cosmos WebRTC) --------------------------------
+
+    @app.get(
+        "/api/test-call/accounts/{account_id}/capabilities",
+        response_model=TestCallCapabilitiesResponse,
+    )
+    async def get_test_call_capabilities(
+        account_id: str, response: Response
+    ) -> TestCallCapabilitiesResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.get_test_call_capabilities(account_id)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+        except TestCallInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail="Muse rate limited; try again shortly") from exc
+        except (VmSleepingError, TransientGatewayError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+    @app.post("/api/test-call", response_model=TestCallStartResponse, status_code=201)
+    async def start_test_call(
+        payload: TestCallStartRequest, response: Response
+    ) -> TestCallStartResponse | JSONResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.start_test_call(payload)
+        except VoiceProtocolError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+        except TestCallConflictError as exc:
+            if exc.call_id:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": str(exc),
+                        "call_id": exc.call_id,
+                        "state": exc.state,
+                    },
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Test-Call-Id": exc.call_id,
+                    },
+                )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except TestCallInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CookieExpiredError as exc:
+            raise HTTPException(status_code=401, detail="Muse cookie expired") from exc
+        except RateLimitError as exc:
+            raise HTTPException(status_code=429, detail="Muse rate limited; try again shortly") from exc
+        except TestCallStartUnknownError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "detail": str(exc),
+                    "call_id": exc.call_id,
+                    "state": TestCallState.START_UNKNOWN.value,
+                    "error_code": "START_UNKNOWN",
+                },
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Test-Call-Id": exc.call_id,
+                },
+            )
+        except (VmSleepingError, TransientGatewayError, SessionStartUnknownError) as exc:
+            raise HTTPException(status_code=502, detail="Muse gateway error") from exc
+
+    @app.get(
+        "/api/test-call/accounts/{account_id}/lookup",
+        response_model=TestCallStatusResponse,
+    )
+    async def lookup_test_call(
+        account_id: str,
+        response: Response,
+        client_call_key: str | None = Query(default=None, min_length=8, max_length=64),
+    ) -> TestCallStatusResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return service.lookup_test_call(account_id, client_call_key=client_call_key)
+        except AccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Account not found") from exc
+        except TestCallNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Test call not found") from exc
+
+    @app.post(
+        "/api/test-call/{call_id}/heartbeat",
+        response_model=TestCallHeartbeatResponse,
+    )
+    async def heartbeat_test_call(
+        call_id: str, response: Response
+    ) -> TestCallHeartbeatResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await service.heartbeat_test_call(call_id)
+        except TestCallNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Test call not found") from exc
+        except TestCallInvalidStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/test-call/{call_id}/end", response_model=TestCallEndResponse)
+    async def end_test_call(
+        call_id: str,
+        force_dismiss_unknown: bool = Query(default=False),
+    ) -> JSONResponse:
+        res = await service.end_test_call(
+            call_id, force_dismiss_unknown=force_dismiss_unknown
+        )
+        return JSONResponse(
+            content=res.model_dump(),
+            status_code=200 if res.deleted else 202,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/test-call/{call_id}", response_model=TestCallStatusResponse)
+    async def get_test_call_status(
+        call_id: str, response: Response
+    ) -> TestCallStatusResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return service.get_test_call_status(call_id)
+        except TestCallNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Test call not found") from exc
 
     @app.get("/api/stream")
     async def stream(request: Request) -> StreamingResponse:

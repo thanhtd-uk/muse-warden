@@ -2,24 +2,43 @@
 
 from __future__ import annotations
 
+import base64
+import datetime as dt
 import email.utils
 import json
 import mimetypes
 import os
+import re
+import secrets
 import threading
 import time
 import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
-from curl_cffi import requests as rq
+from curl_cffi import CurlECode, CurlOpt, requests as rq
 from curl_cffi.requests import WebSocket
+from curl_cffi.requests.exceptions import CurlError
 from curl_cffi.requests.websockets import WebSocketTimeout
 from muse_cli import cli as muse_cli_ops
-from muse_cli.gateway import GATEWAY_HOST, Gateway, GatewayError, _hatch_headers, media_path
+from muse_cli.gateway import (
+    GATEWAY_HOST,
+    HATCH_APP_ID,
+    Gateway as _UpstreamGateway,
+    GatewayError,
+    _hatch_headers,
+    media_path,
+)
 from noise.connection import Keypair, NoiseConnection
 
 from .crypto import sanitize_error
+from .voice_protocol import (
+    VoiceProtocolError,
+    build_answer_sdp,
+    build_join_body,
+    mint_server_identity,
+    parse_join_reply,
+)
 
 
 class MuseClientError(RuntimeError):
@@ -84,6 +103,10 @@ class SessionStartUnknownError(MuseClientError):
 
 class SendDeliveryUnknownError(MuseClientError):
     """Outcome of chat.stream RPC is ambiguous (timeout/reset/5xx after send)."""
+
+
+class VoiceCallCancelledError(MuseClientError):
+    """Test call was cancelled before upstream voice.calls.join was dispatched."""
 
 
 def parse_retry_after(header_value: str | None) -> float | None:
@@ -262,42 +285,82 @@ def detect_public_media_kind(url: str | None) -> str | None:
     return kind if kind in ("image", "video", "audio") else None
 
 
-class _ProxiedGateway(Gateway):
-    """Gateway subclass routing wss://hatch.metaaivm.com through an explicit proxy URL."""
+class _WardenGateway(_UpstreamGateway):
+    """Gateway subclass honoring one absolute deadline, optional proxy, and Warden-owned wakes."""
 
     def __init__(
         self,
         vm_id: str,
         hatch_token: str,
-        proxy_url: str,
+        *,
+        proxy_url: str | None = None,
         timeout: float = 20.0,
     ) -> None:
         self.vm_id = vm_id
+        deadline = time.monotonic() + max(1.0, float(timeout))
         url = (
             f"wss://{GATEWAY_HOST}/v1/noise?vm_id={vm_id}"
             f"&auth_token={urllib.parse.quote(hatch_token, safe='')}"
+            f"&app_id={HATCH_APP_ID}"
         )
+        status: int | None = None
+
+        def _response_header(line: bytes) -> int:
+            nonlocal status
+            match = re.match(rb"HTTP/\S+ (\d{3})(?:\s|$)", line)
+            if match:
+                status = int(match[1])
+            return len(line)
+
         self.ws = WebSocket()
+        connect_kw: dict[str, Any] = {
+            "impersonate": "chrome",
+            "timeout": max(0.5, deadline - time.monotonic()),
+            "verify": True,
+            "curl_options": {CurlOpt.HEADERFUNCTION: _response_header},
+        }
+        if proxy_url:
+            connect_kw["proxy"] = proxy_url
+
         try:
-            self.ws.connect(
-                url,
-                impersonate="chrome",
-                proxy=proxy_url,
-                timeout=timeout,
-                verify=True,
-            )
+            self.ws.connect(url, **connect_kw)
+        except CurlError as exc:
+            self.close()
+            if isinstance(exc, rq.exceptions.Timeout) or exc.code == CurlECode.OPERATION_TIMEDOUT:
+                raise TimeoutError("gateway connect timed out") from None
+            if status is not None and status >= 300:
+                raise GatewayError(
+                    status,
+                    {"error": f"Muse's gateway refused the WebSocket connection (HTTP {status})."},
+                ) from None
+            raise GatewayError(
+                -1,
+                {"error": f"Could not open a WebSocket to Muse's gateway (curl error {exc.code})."},
+            ) from None
         except rq.exceptions.Timeout:
             self.close()
             raise TimeoutError("gateway connect timed out") from None
+        except BaseException:
+            self.close()
+            raise
+
         try:
             noise = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
             noise.set_as_initiator()
             noise.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
             noise.start_handshake()
-            self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=timeout)
-            m2, _ = self.ws.recv(timeout=timeout)
-            noise.read_message(bytes(m2))
-            self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=timeout)
+
+            for step in range(2):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("gateway handshake timed out")
+                self.ws.send_bytes(bytes(noise.write_message(b"")), timeout=rem)
+                if step == 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("gateway handshake timed out")
+                    m2, _ = self.ws.recv(timeout=rem)
+                    noise.read_message(bytes(m2))
             assert noise.handshake_finished
         except (WebSocketTimeout, rq.exceptions.Timeout):
             self.close()
@@ -310,6 +373,9 @@ class _ProxiedGateway(Gateway):
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
         self._chunks = {}
+
+
+Gateway = _WardenGateway
 
 
 class MuseClient:
@@ -485,25 +551,27 @@ class MuseClient:
         *,
         use_proxy: bool,
         timeout: float | None = None,
-    ) -> Gateway:
+    ) -> _UpstreamGateway:
         effective_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        proxy_arg = self.proxy_url if (use_proxy and self.proxy_url) else None
         try:
-            if use_proxy and self.proxy_url:
-                return _ProxiedGateway(
-                    vm_id=vm_id,
-                    hatch_token=hatch_token,
-                    proxy_url=self.proxy_url,
-                    timeout=effective_timeout,
-                )
             return Gateway(
-                cookies,
                 vm_id=vm_id,
-                access_token=access_token,
                 hatch_token=hatch_token,
+                proxy_url=proxy_arg,
+                timeout=effective_timeout,
             )
         except TimeoutError as exc:
             raise GatewayTimeoutError(f"Gateway connect timeout: {exc}") from exc
         except GatewayError as exc:
+            if exc.status in (401, 403):
+                raise GatewayUpgradeAuthError(
+                    f"Gateway upgrade rejected: {sanitize_error(str(exc))}"
+                ) from exc
+            if exc.status in (502, 503, 504):
+                raise GatewayWakeNeededError(
+                    f"Gateway connect refused (VM likely sleeping): {sanitize_error(str(exc))}"
+                ) from exc
             raise TransientGatewayError(sanitize_error(str(exc))) from exc
         except Exception as exc:
             msg = str(exc)
@@ -1614,5 +1682,454 @@ class MuseClient:
 
                 if done:
                     break
+        finally:
+            gw.close()
+
+    # -- Cosmos WebRTC Voice Call Operations --------------------------------
+
+    @staticmethod
+    def _is_call_missing_error(exc: GatewayError) -> bool:
+        """Strictly recognize call-level missing/already-ended responses (never bare 404 or 5xx)."""
+        if exc.status == -1 or exc.status >= 500:
+            return False
+        raw = exc.payload
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        parsed = raw if isinstance(raw, dict) else None
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip().lower()
+                msg = str(err.get("message") or "").strip().lower()
+                if code in ("call_not_found", "already_ended", "call_already_ended"):
+                    return True
+                if code == "not_found" and ("call" in msg or "session" in msg):
+                    return True
+                if "call not found" in msg or "already ended" in msg:
+                    return True
+                if code:
+                    return False
+            elif isinstance(err, str):
+                low_err = err.strip().lower()
+                return (
+                    low_err in ("call_not_found", "already_ended", "call_already_ended")
+                    or "call not found" in low_err
+                    or "already ended" in low_err
+                )
+        if exc.status in (400, 404, 409, 410):
+            low = str(raw or "").lower()
+            return (
+                "call not found" in low
+                or "call_not_found" in low
+                or "already ended" in low
+                or "already_ended" in low
+            )
+        return False
+
+    @staticmethod
+    def _normalize_endpoint(ep_raw: Any) -> dict[str, Any]:
+        if not isinstance(ep_raw, dict) or not ep_raw.get("host"):
+            raise VoiceProtocolError("voice.calls.media_endpoint returned no host")
+        if not ep_raw.get("enable_media_to_cosmos"):
+            raise VoiceProtocolError(
+                "This account does not have Cosmos voice enabled (enable_media_to_cosmos=false)."
+            )
+        return {
+            "host": str(ep_raw["host"]),
+            "port": int(ep_raw.get("port") or 3478),
+            "vip_type": str(ep_raw.get("vip_type") or "UNKNOWN"),
+            "ip4": ep_raw.get("ip4_address"),
+            "ip6": ep_raw.get("ip6_address"),
+            "route": ep_raw.get("route"),
+            "enable_media_to_cosmos": True,
+        }
+
+    def fetch_voice_capabilities_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect Cosmos voice readiness + active voice preset (read-only; no call placed)."""
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            try:
+                ep_raw = gw.call_json(
+                    "voice.calls.media_endpoint",
+                    query={"enable_media_to_cosmos": "true"},
+                    timeout=min(8.0, max(1.0, deadline - time.monotonic())),
+                )
+            except GatewayError as exc:
+                if exc.status == 429:
+                    raise RateLimitError("voice.calls.media_endpoint rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"media_endpoint timeout: {exc}") from exc
+
+            cosmos_enabled = bool(
+                isinstance(ep_raw, dict) and ep_raw.get("host") and ep_raw.get("enable_media_to_cosmos")
+            )
+            endpoint_summary = {
+                "host": ep_raw.get("host") if isinstance(ep_raw, dict) else None,
+                "port": ep_raw.get("port") if isinstance(ep_raw, dict) else None,
+                "vip_type": ep_raw.get("vip_type") if isinstance(ep_raw, dict) else None,
+                "ip4": ep_raw.get("ip4_address") if isinstance(ep_raw, dict) else None,
+                "ip6": ep_raw.get("ip6_address") if isinstance(ep_raw, dict) else None,
+                "route": ep_raw.get("route") if isinstance(ep_raw, dict) else None,
+                "enable_media_to_cosmos": cosmos_enabled,
+            }
+            active_voice: dict[str, Any] | None = None
+            rem = deadline - time.monotonic()
+            if rem > 1.2:
+                try:
+                    av = gw.call_json("voice.active_voice", timeout=min(4.0, rem))
+                    if isinstance(av, dict):
+                        active_voice = {
+                            "voice_id": av.get("voice_id"),
+                            "voice_name": av.get("voice_name"),
+                            "source": av.get("source"),
+                        }
+                except Exception:
+                    active_voice = None
+            return {
+                "cosmos_enabled": cosmos_enabled,
+                "endpoint": endpoint_summary,
+                "active_voice": active_voice,
+            }
+        finally:
+            gw.close()
+
+    def open_and_join_voice_call_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        *,
+        offer_info: dict[str, Any],
+        remote_call_id: str,
+        client_session_id: str,
+        isolated_session: bool = True,
+        transport_mode: str = "udp+tcp",
+        should_cancel: Callable[[], bool] | None = None,
+        on_side_session_created: Callable[[str], bool] | None = None,
+        on_before_join: Callable[[], bool] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Open a dedicated voice Gateway, optionally start side chat, JOIN Cosmos, and keep GW open."""
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(2.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        keep_open = False
+        muse_session_id: str | None = None
+        try:
+            def _check_cancelled() -> None:
+                if should_cancel is not None and should_cancel():
+                    raise VoiceCallCancelledError("Test call cancelled during setup")
+
+            def _rem_or_timeout(label: str, cap: float | None = None) -> float:
+                rem = deadline - time.monotonic()
+                if rem <= 0.5:
+                    raise GatewayTimeoutError(f"{label} budget exhausted")
+                return min(cap, rem) if cap is not None else rem
+
+            _check_cancelled()
+            if isolated_session:
+                rem_start = _rem_or_timeout("session.start", 10.0)
+                try:
+                    start_res = gw.call_json(
+                        "session.start",
+                        body={
+                            "method": "/api/session/start",
+                            "params": {"origin": "fresh", "lifecycle": "persistent"},
+                        },
+                        timeout=rem_start,
+                    )
+                except GatewayError as exc:
+                    if exc.status == 429:
+                        raise RateLimitError("session.start rate limited") from exc
+                    if 400 <= exc.status < 500:
+                        raise TransientGatewayError(sanitize_error(str(exc))) from exc
+                    raise SessionStartUnknownError(
+                        f"session.start failed ambiguously: {sanitize_error(str(exc))}"
+                    ) from exc
+                except (TimeoutError, Exception) as exc:
+                    raise SessionStartUnknownError(
+                        f"session.start timeout/error: {sanitize_error(str(exc))}"
+                    ) from exc
+
+                muse_session_id = str(
+                    (start_res or {}).get("session_id") or (start_res or {}).get("id") or ""
+                ).strip()
+                if not muse_session_id:
+                    raise SessionStartUnknownError("session.start returned no session_id")
+                if on_side_session_created is not None and not on_side_session_created(muse_session_id):
+                    raise VoiceCallCancelledError("Test call reservation gone after session.start")
+                _check_cancelled()
+                rem_ren = deadline - time.monotonic()
+                if rem_ren > 1.5:
+                    try:
+                        gw.call_json(
+                            "session.rename",
+                            body={"session_id": muse_session_id, "title": "[warden-test-call]"},
+                            timeout=min(4.0, rem_ren),
+                        )
+                    except Exception:
+                        pass
+
+            _check_cancelled()
+            rem_ep = _rem_or_timeout("voice.calls.media_endpoint", 8.0)
+            try:
+                ep_raw = gw.call_json(
+                    "voice.calls.media_endpoint",
+                    query={"enable_media_to_cosmos": "true"},
+                    timeout=rem_ep,
+                )
+            except GatewayError as exc:
+                if exc.status == 429:
+                    raise RateLimitError("voice.calls.media_endpoint rate limited") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"media_endpoint timeout: {exc}") from exc
+
+            endpoint = self._normalize_endpoint(ep_raw)
+
+            active_voice: dict[str, Any] | None = None
+            rem_av = deadline - time.monotonic()
+            if rem_av > 2.5:
+                try:
+                    av = gw.call_json("voice.active_voice", timeout=min(3.0, rem_av - 1.5))
+                    if isinstance(av, dict):
+                        active_voice = {
+                            "voice_id": av.get("voice_id"),
+                            "voice_name": av.get("voice_name"),
+                            "source": av.get("source"),
+                        }
+                except Exception:
+                    active_voice = None
+
+            _check_cancelled()
+            server_identity = mint_server_identity()
+            server_identity["server_ufrag"] = secrets.token_hex(8)
+            server_identity["server_ice_pwd"] = base64.b64encode(
+                secrets.token_bytes(18)
+            ).decode("ascii")
+            transaction_id = secrets.randbelow(0x7FFFFFFF) + 1
+            join_body = build_join_body(
+                offer_info,
+                endpoint,
+                server_identity,
+                call_id=remote_call_id,
+                client_session_id=client_session_id,
+                transaction_id=transaction_id,
+                thread_id=muse_session_id,
+                device="app-audio",
+            )
+
+            _check_cancelled()
+            rem_join = _rem_or_timeout("voice.calls.join", 12.0)
+            if on_before_join is not None and not on_before_join():
+                raise VoiceCallCancelledError("Test call cancelled before voice.calls.join")
+
+            try:
+                answer_raw = gw.call_json(
+                    "voice.calls.join",
+                    body=join_body,
+                    timeout=rem_join,
+                )
+            except GatewayError as exc:
+                if exc.status == 429:
+                    raise RateLimitError("voice.calls.join rate limited") from exc
+                if 400 <= exc.status < 500:
+                    raise VoiceProtocolError(f"voice.calls.join rejected: {sanitize_error(str(exc))}") from exc
+                raise TransientGatewayError(sanitize_error(str(exc))) from exc
+            except TimeoutError as exc:
+                raise GatewayTimeoutError(f"voice.calls.join timeout: {exc}") from exc
+
+            started_at = time.time()
+            raw_reply_b64 = (
+                answer_raw.get("payload_b64") if isinstance(answer_raw, dict) else None
+            )
+            if not raw_reply_b64:
+                raise VoiceProtocolError("voice.calls.join returned no payload_b64")
+            header, reply = parse_join_reply(raw_reply_b64)
+            answer_sdp = build_answer_sdp(
+                offer_info,
+                endpoint,
+                reply,
+                server_identity,
+                transport_mode=transport_mode,
+            )
+
+            keep_open = True
+            return {
+                "gw": gw,
+                "answer_sdp": answer_sdp,
+                "muse_session_id": muse_session_id,
+                "endpoint": endpoint,
+                "active_voice": active_voice,
+                "started_at": started_at,
+                "reply_meta": {
+                    "header_status": header["status"],
+                    "server_ufrag_updated": bool(reply.get("server_ufrag")),
+                    "vip_ip4": reply.get("vip_ip4"),
+                    "vip_ip6": reply.get("vip_ip6"),
+                    "accepted_client_audio_ssrc": reply.get("accepted_client_audio_ssrc"),
+                },
+            }
+        finally:
+            if not keep_open:
+                gw.close()
+
+    def ping_voice_gateway_sync(self, gw: Gateway, timeout: float = 5.0) -> bool:
+        """Run a lightweight read-only RPC on a held voice Gateway to keep NAT/LB alive."""
+        try:
+            gw.call_json("chat.unread_count", timeout=timeout)
+            return True
+        except Exception:
+            return False
+
+    def end_voice_call_on_gw_sync(
+        self,
+        gw: Gateway,
+        *,
+        remote_call_id: str,
+        client_session_id: str,
+        started_at: float,
+        ended_at: float,
+        thread_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> bool:
+        """Send voice.end_call over an open Gateway; returns True on ok or 404 call_not_found."""
+        start_dt = dt.datetime.fromtimestamp(started_at, tz=dt.timezone.utc)
+        end_dt = max(
+            dt.datetime.fromtimestamp(ended_at, tz=dt.timezone.utc),
+            start_dt + dt.timedelta(milliseconds=1),
+        )
+        body: dict[str, Any] = {
+            "call_id": remote_call_id,
+            "client_session_id": client_session_id,
+            "call_started_at": start_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "call_ended_at": end_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        }
+        if thread_id:
+            body["thread_id"] = thread_id
+        try:
+            res = gw.call_json("voice.end_call", body=body, timeout=timeout)
+        except GatewayError as exc:
+            if self._is_call_missing_error(exc):
+                return True
+            if exc.status == 429:
+                raise RateLimitError("voice.end_call rate limited") from exc
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+        except TimeoutError as exc:
+            raise GatewayTimeoutError(f"voice.end_call timeout: {exc}") from exc
+        except Exception as exc:
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+        if isinstance(res, dict) and res.get("ok") is True:
+            return True
+        raise TransientGatewayError("voice.end_call did not return ok=true")
+
+    def end_voice_call_fresh_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        *,
+        remote_call_id: str,
+        client_session_id: str,
+        started_at: float,
+        ended_at: float,
+        thread_id: str | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            return self.end_voice_call_on_gw_sync(
+                gw,
+                remote_call_id=remote_call_id,
+                client_session_id=client_session_id,
+                started_at=started_at,
+                ended_at=ended_at,
+                thread_id=thread_id,
+                timeout=min(10.0, rpc_timeout),
+            )
+        finally:
+            gw.close()
+
+    def delete_voice_session_on_gw_sync(
+        self, gw: Gateway, session_id: str, timeout: float = 10.0
+    ) -> bool:
+        """Delete an isolated voice side chat without issuing chat.cancel; True if deleted/404."""
+        sid = self._require_session_id(session_id)
+        try:
+            gw.call_json(
+                "session.delete",
+                body={"method": "/api/session/delete", "session_id": sid},
+                timeout=timeout,
+            )
+            return True
+        except GatewayError as exc:
+            if self._is_session_missing_error(exc):
+                return True
+            if self._is_session_active_conflict_error(exc):
+                return False
+            if exc.status == 429:
+                raise RateLimitError("session.delete rate limited") from exc
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+        except TimeoutError as exc:
+            raise GatewayTimeoutError(f"session.delete timeout: {exc}") from exc
+        except Exception as exc:
+            raise TransientGatewayError(sanitize_error(str(exc))) from exc
+
+    def delete_voice_session_fresh_sync(
+        self,
+        cookies: str,
+        vm_id: str,
+        access_token: str,
+        hatch_token: str,
+        session_id: str,
+        timeout: float | None = None,
+    ) -> bool:
+        """Connect fresh Gateway and delete isolated voice side chat with short conflict backoff."""
+        sid = self._require_session_id(session_id)
+        rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
+        deadline = time.monotonic() + rpc_timeout
+        gw = self._connect_gateway(
+            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+        )
+        try:
+            if self.delete_voice_session_on_gw_sync(
+                gw, sid, timeout=min(8.0, max(1.0, deadline - time.monotonic()))
+            ):
+                return True
+            for delay in (0.5, 1.2):
+                rem = deadline - time.monotonic()
+                if rem <= 1.2:
+                    break
+                time.sleep(min(delay, max(0.0, rem - 1.2)))
+                if self.delete_voice_session_on_gw_sync(
+                    gw, sid, timeout=min(6.0, max(1.0, deadline - time.monotonic()))
+                ):
+                    return True
+            return False
         finally:
             gw.close()

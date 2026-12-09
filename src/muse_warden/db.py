@@ -88,6 +88,35 @@ CREATE INDEX IF NOT EXISTS idx_test_chat_sessions_state_due
 
 CREATE INDEX IF NOT EXISTS idx_test_chat_sessions_account
     ON test_chat_sessions(account_id);
+
+CREATE TABLE IF NOT EXISTS test_voice_calls (
+    call_id TEXT PRIMARY KEY,
+    client_call_key TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    vm_id TEXT NOT NULL,
+    isolated_session INTEGER NOT NULL DEFAULT 1,
+    muse_session_id TEXT,
+    remote_call_id TEXT NOT NULL,
+    client_session_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    join_sent INTEGER NOT NULL DEFAULT 0,
+    started_at REAL,
+    ended_at REAL,
+    last_heartbeat_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    max_ends_at REAL NOT NULL,
+    cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+    next_cleanup_at REAL,
+    last_error_code TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_voice_calls_state_due
+    ON test_voice_calls(state, expires_at, max_ends_at, next_cleanup_at);
+
+CREATE INDEX IF NOT EXISTS idx_test_voice_calls_account
+    ON test_voice_calls(account_id);
 """
 
 
@@ -676,6 +705,329 @@ class Database:
                 """
                 SELECT COUNT(*) AS cnt FROM test_chat_sessions
                 WHERE state IN ('closing', 'closing_starting', 'start_unknown')
+                """
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    # -- Ephemeral Test Voice Call repository -------------------------------
+
+    @staticmethod
+    def _voice_row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["isolated_session"] = bool(d["isolated_session"])
+        d["join_sent"] = bool(d["join_sent"])
+        return d
+
+    def reserve_test_voice_call(
+        self, record: dict[str, Any], *, max_concurrent: int
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Atomically enforce idempotency, 1 call per account, and global max concurrency."""
+        now = time.time()
+        created_at = record.get("created_at", now)
+        with self._lock:
+            dup = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE client_call_key = ?",
+                (record["client_call_key"],),
+            ).fetchone()
+            if dup is not None:
+                return self._voice_row_to_dict(dup), "duplicate_key"
+
+            acc_row = self._conn.execute(
+                """
+                SELECT * FROM test_voice_calls
+                WHERE account_id = ? AND state IN ('starting', 'active', 'ending_call')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (record["account_id"],),
+            ).fetchone()
+            if acc_row is not None:
+                return self._voice_row_to_dict(acc_row), "account_busy"
+
+            glob_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM test_voice_calls
+                WHERE state IN ('starting', 'active')
+                """
+            ).fetchone()
+            if glob_row and int(glob_row["cnt"]) >= max(1, int(max_concurrent)):
+                return None, "capacity_full"
+
+            self._conn.execute(
+                """
+                INSERT INTO test_voice_calls (
+                    call_id, client_call_key, account_id, vm_id, isolated_session,
+                    muse_session_id, remote_call_id, client_session_id, state,
+                    join_sent, started_at, ended_at, last_heartbeat_at, expires_at,
+                    max_ends_at, cleanup_attempts, next_cleanup_at, last_error_code,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["call_id"],
+                    record["client_call_key"],
+                    record["account_id"],
+                    record["vm_id"],
+                    1 if record.get("isolated_session", True) else 0,
+                    record.get("muse_session_id"),
+                    record["remote_call_id"],
+                    record["client_session_id"],
+                    record["state"],
+                    1 if record.get("join_sent", False) else 0,
+                    record.get("started_at"),
+                    record.get("ended_at"),
+                    record.get("last_heartbeat_at", created_at),
+                    record["expires_at"],
+                    record["max_ends_at"],
+                    record.get("cleanup_attempts", 0),
+                    record.get("next_cleanup_at"),
+                    record.get("last_error_code"),
+                    created_at,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE call_id = ?",
+                (record["call_id"],),
+            ).fetchone()
+        return self._voice_row_to_dict(row), None
+
+    def get_test_voice_call(self, call_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE call_id = ?",
+                (call_id,),
+            ).fetchone()
+        return self._voice_row_to_dict(row)
+
+    def get_test_voice_call_by_client_key(self, client_call_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE client_call_key = ?",
+                (client_call_key,),
+            ).fetchone()
+        return self._voice_row_to_dict(row)
+
+    def get_test_voice_call_by_account_and_key(
+        self, account_id: str, client_call_key: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE account_id = ? AND client_call_key = ?",
+                (account_id, client_call_key),
+            ).fetchone()
+        return self._voice_row_to_dict(row)
+
+    def get_latest_test_voice_call_for_account(self, account_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE account_id = ? ORDER BY created_at DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+        return self._voice_row_to_dict(row)
+
+    def list_test_voice_calls_for_account(self, account_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE account_id = ? ORDER BY created_at ASC",
+                (account_id,),
+            ).fetchall()
+        out = [self._voice_row_to_dict(r) for r in rows]
+        return [r for r in out if r is not None]
+
+    def update_test_voice_call(
+        self,
+        call_id: str,
+        fields: dict[str, Any],
+        *,
+        expected_states: tuple[str, ...] | None = None,
+        require_unexpired_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_test_voice_call(call_id)
+        allowed = {
+            "muse_session_id",
+            "state",
+            "join_sent",
+            "started_at",
+            "ended_at",
+            "last_heartbeat_at",
+            "expires_at",
+            "max_ends_at",
+            "cleanup_attempts",
+            "next_cleanup_at",
+            "last_error_code",
+        }
+        payload: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed:
+                raise ValueError(f"Unsupported test_voice_calls column update: {k}")
+            if k == "join_sent":
+                payload[k] = 1 if v else 0
+            else:
+                payload[k] = v
+        payload["updated_at"] = time.time()
+
+        cols = ", ".join(f"{k} = ?" for k in payload)
+        vals: list[Any] = list(payload.values()) + [call_id]
+        sql = f"UPDATE test_voice_calls SET {cols} WHERE call_id = ?"
+        if expected_states is not None:
+            if not expected_states:
+                return None
+            placeholders = ", ".join("?" for _ in expected_states)
+            sql += f" AND state IN ({placeholders})"
+            vals.extend(expected_states)
+        if require_unexpired_at is not None:
+            sql += " AND expires_at > ? AND max_ends_at > ?"
+            vals.extend((require_unexpired_at, require_unexpired_at))
+
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM test_voice_calls WHERE call_id = ?",
+                (call_id,),
+            ).fetchone()
+        return self._voice_row_to_dict(row)
+
+    def delete_test_voice_call(
+        self,
+        call_id: str,
+        *,
+        expected_states: tuple[str, ...] | None = None,
+    ) -> bool:
+        sql = "DELETE FROM test_voice_calls WHERE call_id = ?"
+        vals: list[Any] = [call_id]
+        if expected_states is not None:
+            if not expected_states:
+                return False
+            placeholders = ", ".join("?" for _ in expected_states)
+            sql += f" AND state IN ({placeholders})"
+            vals.extend(expected_states)
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def recover_test_voice_calls_on_startup(self, now: float | None = None) -> dict[str, int]:
+        now = time.time() if now is None else now
+        with self._lock:
+            cur_ending = self._conn.execute(
+                """
+                UPDATE test_voice_calls
+                SET state = 'ending_call',
+                    ended_at = COALESCE(ended_at, ?),
+                    next_cleanup_at = ?,
+                    updated_at = ?
+                WHERE state IN ('starting', 'active') AND join_sent = 1
+                """,
+                (now, now, now),
+            )
+            cur_deleting = self._conn.execute(
+                """
+                UPDATE test_voice_calls
+                SET state = 'deleting_session',
+                    ended_at = COALESCE(ended_at, ?),
+                    next_cleanup_at = ?,
+                    updated_at = ?
+                WHERE state IN ('starting', 'active')
+                  AND join_sent = 0
+                  AND muse_session_id IS NOT NULL
+                  AND TRIM(muse_session_id) != ''
+                """,
+                (now, now, now),
+            )
+            cur_unknown = self._conn.execute(
+                """
+                UPDATE test_voice_calls
+                SET state = 'start_unknown',
+                    last_error_code = 'START_UNKNOWN',
+                    next_cleanup_at = NULL,
+                    updated_at = ?
+                WHERE state = 'starting'
+                  AND join_sent = 0
+                  AND (muse_session_id IS NULL OR TRIM(muse_session_id) = '')
+                  AND isolated_session = 1
+                """,
+                (now,),
+            )
+            cur_deleted = self._conn.execute(
+                """
+                DELETE FROM test_voice_calls
+                WHERE state IN ('starting', 'active')
+                  AND join_sent = 0
+                  AND (muse_session_id IS NULL OR TRIM(muse_session_id) = '')
+                  AND isolated_session = 0
+                """
+            )
+            self._conn.commit()
+        return {
+            "recovered_ending_call": cur_ending.rowcount,
+            "recovered_deleting_session": cur_deleting.rowcount,
+            "marked_start_unknown": cur_unknown.rowcount,
+            "deleted_unjoined": cur_deleted.rowcount,
+        }
+
+    def list_expired_test_voice_calls(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM test_voice_calls
+                WHERE state IN ('starting', 'active')
+                  AND (expires_at <= ? OR max_ends_at <= ?)
+                ORDER BY expires_at ASC
+                """,
+                (now, now),
+            ).fetchall()
+        out = [self._voice_row_to_dict(r) for r in rows]
+        return [r for r in out if r is not None]
+
+    def list_due_test_voice_call_cleanups(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM test_voice_calls
+                WHERE state IN ('ending_call', 'deleting_session')
+                  AND next_cleanup_at IS NOT NULL
+                  AND next_cleanup_at <= ?
+                ORDER BY next_cleanup_at ASC, created_at ASC
+                """,
+                (now,),
+            ).fetchall()
+        out = [self._voice_row_to_dict(r) for r in rows]
+        return [r for r in out if r is not None]
+
+    def reset_test_voice_call_cleanups_for_account(
+        self, account_id: str, now: float | None = None
+    ) -> int:
+        now = time.time() if now is None else now
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE test_voice_calls
+                SET cleanup_attempts = 0,
+                    next_cleanup_at = ?,
+                    last_error_code = NULL,
+                    updated_at = ?
+                WHERE account_id = ? AND state IN ('ending_call', 'deleting_session')
+                """,
+                (now, now, account_id),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def count_pending_test_voice_call_cleanups(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM test_voice_calls
+                WHERE state IN ('ending_call', 'deleting_session', 'start_unknown')
                 """
             ).fetchone()
         return int(row["cnt"]) if row else 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -142,6 +143,7 @@ class SystemStatusPublic(BaseModel):
     total_accounts: int
     wake_all: WakeAllStatusPublic
     test_chat_pending_cleanup: int = 0
+    test_call_pending_cleanup: int = 0
 
 
 # -- Channel-Agnostic Phase 2 Contracts ---------------------------------------
@@ -275,3 +277,87 @@ class TestChatCloseResponse(BaseModel):
     state: str
     pending_cleanup: bool = False
     error_code: str | None = None
+
+
+# -- Ephemeral Test Call (Cosmos WebRTC) Contracts ----------------------------
+
+
+class TestCallState(str, Enum):
+    STARTING = "starting"
+    ACTIVE = "active"
+    ENDING_CALL = "ending_call"
+    DELETING_SESSION = "deleting_session"
+    START_UNKNOWN = "start_unknown"
+
+
+class TestCallCapabilitiesResponse(BaseModel):
+    account_id: str
+    vm_id: str
+    cosmos_enabled: bool
+    endpoint_host: str | None = None
+    endpoint_port: int | None = None
+    vip_type: str | None = None
+    active_voice: dict[str, Any] | None = None
+    woke_vm: bool = False
+    wake_ms: int | None = None
+
+
+class TestCallStartRequest(BaseModel):
+    account_id: str = Field(..., min_length=1, max_length=64)
+    client_call_key: str = Field(..., min_length=8, max_length=64)
+    offer_sdp: str = Field(..., min_length=1, max_length=32768)
+    isolated_session: bool = True
+    transport_mode: Literal["udp+tcp", "tcp-only"] = "udp+tcp"
+
+
+class TestCallStartResponse(BaseModel):
+    call_id: str
+    account_id: str
+    vm_id: str
+    state: TestCallState
+    answer_sdp: str
+    isolated_session: bool
+    muse_session_id: str | None = None
+    opus_pt: int
+    opus_pt_matches_cosmos: bool
+    active_voice: dict[str, Any] | None = None
+    endpoint_meta: dict[str, Any] = Field(default_factory=dict)
+    heartbeat_interval_sec: int
+    max_duration_sec: int
+    expires_at: float
+    max_ends_at: float
+    server_now: float = Field(default_factory=time.time)
+    woke_vm: bool = False
+    wake_ms: int | None = None
+
+
+class TestCallHeartbeatResponse(BaseModel):
+    call_id: str
+    state: TestCallState
+    expires_at: float
+    max_ends_at: float
+    server_now: float = Field(default_factory=time.time)
+    gateway_alive: bool = True
+
+
+class TestCallEndResponse(BaseModel):
+    call_id: str
+    ended: bool
+    deleted: bool
+    state: str
+    pending_cleanup: bool = False
+    error_code: str | None = None
+
+
+class TestCallStatusResponse(BaseModel):
+    call_id: str
+    account_id: str
+    vm_id: str
+    state: TestCallState
+    isolated_session: bool
+    muse_session_id: str | None = None
+    join_sent: bool = False
+    pending_cleanup: bool = False
+    expires_at: float
+    max_ends_at: float
+    last_error_code: str | None = None

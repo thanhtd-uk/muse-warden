@@ -14,6 +14,7 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -40,6 +41,13 @@ from .models import (
     ChatReply,
     CircuitState,
     SystemStatusPublic,
+    TestCallCapabilitiesResponse,
+    TestCallEndResponse,
+    TestCallHeartbeatResponse,
+    TestCallStartRequest,
+    TestCallStartResponse,
+    TestCallState,
+    TestCallStatusResponse,
     TestChatApprovalDecideResponse,
     TestChatApprovalPublic,
     TestChatCloseResponse,
@@ -62,12 +70,14 @@ from .muse_client import (
     MediaNotFoundError,
     MediaTooLargeError,
     MuseClient,
+    MuseClientError,
     RateLimitError,
     SendDeliveryUnknownError,
     SessionNotFoundError,
     SessionStartUnknownError,
     TransientGatewayError,
     VmSleepingError,
+    VoiceCallCancelledError,
     classify_media_kind,
     detect_public_media_kind,
     normalize_reaction_emojis,
@@ -76,6 +86,7 @@ from .muse_client import (
 )
 from .runtime import AccountRuntime, AdaptiveLimiter, CircuitBreaker, apply_jitter, full_jitter_backoff
 from .sse import EventBroker
+from .voice_protocol import VoiceProtocolError, parse_offer_sdp
 
 logger = logging.getLogger("muse_warden.service")
 TOKEN_CACHE_TTL_SEC = 15 * 60
@@ -99,6 +110,44 @@ class TestChatClosedError(TestChatInvalidStateError):
 
 class TestChatCleanupPendingError(RuntimeError):
     pass
+
+
+class TestCallNotFoundError(KeyError):
+    pass
+
+
+class TestCallInvalidStateError(ValueError):
+    pass
+
+
+class TestCallConflictError(ValueError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        call_id: str | None = None,
+        state: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.call_id = call_id
+        self.state = state
+
+
+class TestCallStartUnknownError(MuseClientError):
+    def __init__(self, message: str, *, call_id: str) -> None:
+        super().__init__(message)
+        self.call_id = call_id
+
+
+class TestCallCleanupPendingError(RuntimeError):
+    pass
+
+
+@dataclass
+class _HeldVoiceGateway:
+    gw: Any
+    lock: threading.Lock
+    last_ping_at: float
 
 
 @dataclass
@@ -161,6 +210,10 @@ class MuseAccountService:
         self._test_chat_media_streams: dict[str, set[threading.Event]] = {}
         self._max_test_chat_media_streams: int = 3
         self._test_chat_media_max_bytes: int = 50 * 1024 * 1024
+        self._active_voice_gws: dict[str, _HeldVoiceGateway] = {}
+        self._active_voice_tasks: set[asyncio.Task[Any]] = set()
+        self._voice_call_locks: dict[str, asyncio.Lock] = {}
+        self._voice_setup_cancels: dict[str, threading.Event] = {}
         self._wake_all_task: asyncio.Task[None] | None = None
         self._wake_all_cancel = asyncio.Event()
         self._wake_all_state = WakeAllStatusPublic(
@@ -182,6 +235,19 @@ class MuseAccountService:
             self._runtimes[account_id] = rt
         return rt
 
+    def _voice_call_lock(self, call_id: str) -> asyncio.Lock:
+        lk = self._voice_call_locks.get(call_id)
+        if lk is None:
+            lk = asyncio.Lock()
+            self._voice_call_locks[call_id] = lk
+        return lk
+
+    def _prune_voice_call_locks(self) -> None:
+        for cid in list(self._voice_call_locks.keys()):
+            lk = self._voice_call_locks.get(cid)
+            if lk is not None and not lk.locked() and self.db.get_test_voice_call(cid) is None:
+                self._voice_call_locks.pop(cid, None)
+
     def _stop_test_chat_stream(self, chat_id: str) -> None:
         ev = self._test_chat_streams.pop(chat_id, None)
         if ev is not None:
@@ -195,6 +261,13 @@ class MuseAccountService:
         ):
             self._stop_test_chat_stream(cid)
         self._test_chat_media.clear()
+        for call_id in list(self._active_voice_gws.keys()):
+            held = self._active_voice_gws.pop(call_id, None)
+            if held is not None:
+                try:
+                    held.gw.close()
+                except Exception:
+                    pass
         if self._wake_all_task and not self._wake_all_task.done():
             self._wake_all_cancel.set()
             self._wake_all_task.cancel()
@@ -202,7 +275,11 @@ class MuseAccountService:
                 await self._wake_all_task
             except BaseException:
                 pass
-        active_tc = [t for t in self._active_test_chat_tasks if not t.done()]
+        active_tc = [
+            t
+            for t in (self._active_test_chat_tasks | self._active_voice_tasks)
+            if not t.done()
+        ]
         if active_tc:
             _, pending_tc = await asyncio.wait(active_tc, timeout=3.0)
             for t in pending_tc:
@@ -275,6 +352,7 @@ class MuseAccountService:
             total_accounts=sum(counts.values()),
             wake_all=self._wake_all_state.model_copy(),
             test_chat_pending_cleanup=self.db.count_pending_test_chat_cleanups(),
+            test_call_pending_cleanup=self.db.count_pending_test_voice_call_cleanups(),
         )
 
     async def _broadcast_account(self, row: dict[str, Any]) -> None:
@@ -465,10 +543,19 @@ class MuseAccountService:
                 detail=f"cookie_fp={parsed.fingerprint} live_check={not skip_live_check}",
             )
             self.db.reset_test_chat_cleanups_for_account(account_id, now)
+            self.db.reset_test_voice_call_cleanups_for_account(account_id, now)
         await self._broadcast_account(updated)
         return self._to_public(updated)
 
     async def delete_account(self, account_id: str) -> bool:
+        for vcall in self.db.list_test_voice_calls_for_account(account_id):
+            if vcall["state"] in (
+                TestCallState.ENDING_CALL.value,
+                TestCallState.DELETING_SESSION.value,
+            ):
+                await self._run_voice_cleanup_fresh(
+                    vcall["call_id"], allow_wake=True, interactive=True
+                )
         async with self._runtime(account_id).lock:
             existing = self.db.get_account(account_id)
             if not existing:
@@ -498,6 +585,21 @@ class MuseAccountService:
             if remaining:
                 raise TestChatCleanupPendingError(
                     f"Account `{account_id}` still has {len(remaining)} pending Test Chat cleanup(s) on muse.ai."
+                )
+            remaining_calls = self.db.list_test_voice_calls_for_account(account_id)
+            if remaining_calls:
+                active_calls = [
+                    c
+                    for c in remaining_calls
+                    if c["state"]
+                    in (TestCallState.STARTING.value, TestCallState.ACTIVE.value)
+                ]
+                if active_calls:
+                    raise TestCallCleanupPendingError(
+                        f"Account `{account_id}` has an active Test Call; hang up first."
+                    )
+                raise TestCallCleanupPendingError(
+                    f"Account `{account_id}` still has {len(remaining_calls)} pending Test Call cleanup(s) on muse.ai."
                 )
             deleted = self.db.delete_account(account_id)
         if deleted:
@@ -1662,6 +1764,9 @@ class MuseAccountService:
 
     def startup_recover_test_chats(self) -> dict[str, int]:
         return self.db.recover_test_chat_sessions_on_startup(time.time())
+
+    def startup_recover_test_calls(self) -> dict[str, int]:
+        return self.db.recover_test_voice_calls_on_startup(time.time())
 
     def _nudge_account_on_confirmed_cookie_expiry(self, account_id: str) -> None:
         latest = self.db.get_account(account_id)
@@ -3124,6 +3229,881 @@ class MuseAccountService:
                             account_id,
                             err_code,
                         )
+        if changed:
+            await self.broker.publish("system_updated", self.get_system_status().model_dump())
+        return cleaned
+
+    # -- Ephemeral Test Call (Cosmos WebRTC Signaling Broker) ---------------
+
+    async def _run_shielded_voice_call(self, coro: Awaitable[Any]) -> Any:
+        task = asyncio.create_task(coro)
+        self._active_voice_tasks.add(task)
+        task.add_done_callback(self._active_voice_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def get_test_call_capabilities(
+        self, account_id: str
+    ) -> TestCallCapabilitiesResponse:
+        row = self.db.get_account(account_id)
+        if not row:
+            raise AccountNotFoundError(account_id)
+        if not row["enabled"] or row["status"] != AccountStatus.ALIVE.value:
+            raise TestCallInvalidStateError(
+                f"Account `{account_id}` must be ALIVE to check voice capabilities (current: {row['status']})."
+            )
+        vm_id = (row.get("vm_id") or "").strip()
+        if not vm_id:
+            raise TestCallInvalidStateError(f"Account `{account_id}` has no VM ID yet.")
+
+        async with self.limiter.interactive_slot():
+            async with self._runtime(account_id).lock:
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    raise AccountNotFoundError(account_id)
+                if not acc["enabled"] or acc["status"] != AccountStatus.ALIVE.value:
+                    raise TestCallInvalidStateError(
+                        f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
+                    )
+                cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                deadline = time.monotonic() + 25.0
+                try:
+                    res, woke_vm, wake_ms = await self._execute_with_bounded_wake(
+                        account_id=account_id,
+                        row=acc,
+                        cookies=cookies,
+                        vm_id=vm_id,
+                        deadline=deadline,
+                        wake_cap_sec=15.0,
+                        allow_wake=True,
+                        op_cap_sec=12.0,
+                        op_fn=lambda at, ht, to: self._run_io(
+                            self.client.fetch_voice_capabilities_sync,
+                            cookies,
+                            vm_id,
+                            at,
+                            ht,
+                            to,
+                        ),
+                    )
+                except CookieExpiredError:
+                    self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                    raise
+                except RateLimitError as rl_exc:
+                    await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+                    raise
+                ep = res.get("endpoint") or {}
+                return TestCallCapabilitiesResponse(
+                    account_id=account_id,
+                    vm_id=vm_id,
+                    cosmos_enabled=bool(res.get("cosmos_enabled")),
+                    endpoint_host=ep.get("host"),
+                    endpoint_port=ep.get("port"),
+                    vip_type=ep.get("vip_type"),
+                    active_voice=res.get("active_voice"),
+                    woke_vm=woke_vm,
+                    wake_ms=wake_ms,
+                )
+
+    async def start_test_call(self, req: TestCallStartRequest) -> TestCallStartResponse:
+        return await self._run_shielded_voice_call(self._start_test_call_impl(req))
+
+    async def _start_test_call_impl(
+        self, req: TestCallStartRequest
+    ) -> TestCallStartResponse:
+        offer_info = parse_offer_sdp(req.offer_sdp)
+        account_id = req.account_id
+        acc_pre = self.db.get_account(account_id)
+        if not acc_pre:
+            raise AccountNotFoundError(account_id)
+        if not acc_pre["enabled"] or acc_pre["status"] != AccountStatus.ALIVE.value:
+            raise TestCallInvalidStateError(
+                f"Account `{account_id}` must be ALIVE to start Test Call (current: {acc_pre['status']})."
+            )
+        vm_id = (acc_pre.get("vm_id") or "").strip()
+        if not vm_id:
+            raise TestCallInvalidStateError(f"Account `{account_id}` has no VM ID yet.")
+
+        call_id = f"vc-{secrets.token_hex(12)}"
+        remote_call_id = str(uuid.uuid4())
+        client_session_id = str(secrets.randbits(32))
+        now = time.time()
+        ttl = float(self.settings.warden_test_call_heartbeat_ttl_sec)
+        max_dur = float(self.settings.warden_test_call_max_duration_sec)
+
+        existing_row, conflict_reason = self.db.reserve_test_voice_call(
+            {
+                "call_id": call_id,
+                "client_call_key": req.client_call_key,
+                "account_id": account_id,
+                "vm_id": vm_id,
+                "isolated_session": req.isolated_session,
+                "muse_session_id": None,
+                "remote_call_id": remote_call_id,
+                "client_session_id": client_session_id,
+                "state": TestCallState.STARTING.value,
+                "join_sent": False,
+                "last_heartbeat_at": now,
+                "expires_at": now + ttl,
+                "max_ends_at": now + max_dur,
+                "created_at": now,
+            },
+            max_concurrent=self.settings.warden_test_call_max_concurrent,
+        )
+        if conflict_reason == "duplicate_key":
+            raise TestCallConflictError(
+                "Duplicate client_call_key; inspect existing call or generate a new key.",
+                call_id=(existing_row or {}).get("call_id"),
+                state=(existing_row or {}).get("state"),
+            )
+        if conflict_reason == "account_busy":
+            raise TestCallConflictError(
+                f"Account `{account_id}` already has an active or ending Test Call.",
+                call_id=(existing_row or {}).get("call_id"),
+                state=(existing_row or {}).get("state"),
+            )
+        if conflict_reason == "capacity_full":
+            raise TestCallConflictError(
+                "Maximum concurrent Test Calls reached; hang up another call first."
+            )
+
+        cancel_ev = threading.Event()
+        self._voice_setup_cancels[call_id] = cancel_ev
+        res: dict[str, Any] | None = None
+        woke_vm = False
+        wake_ms: int | None = None
+        try:
+            async with self._voice_call_lock(call_id):
+                try:
+                    if cancel_ev.is_set():
+                        self.db.delete_test_voice_call(
+                            call_id, expected_states=(TestCallState.STARTING.value,)
+                        )
+                        raise TestCallInvalidStateError(
+                            "Test call was cancelled before signaling started."
+                        )
+                    async with self.limiter.interactive_slot():
+                        async with self._runtime(account_id).lock:
+                            cur = self.db.get_test_voice_call(call_id)
+                            if (
+                                not cur
+                                or cur["state"] != TestCallState.STARTING.value
+                                or cancel_ev.is_set()
+                            ):
+                                raise TestCallInvalidStateError(
+                                    "Test call was cancelled before signaling started."
+                                )
+                            acc = self.db.get_account(account_id)
+                            if not acc:
+                                raise AccountNotFoundError(account_id)
+                            if not acc["enabled"] or acc["status"] != AccountStatus.ALIVE.value:
+                                raise TestCallInvalidStateError(
+                                    f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
+                                )
+                            cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                            deadline = time.monotonic() + 35.0
+                            res, woke_vm, wake_ms = await self._execute_with_bounded_wake(
+                                account_id=account_id,
+                                row=acc,
+                                cookies=cookies,
+                                vm_id=vm_id,
+                                deadline=deadline,
+                                wake_cap_sec=18.0,
+                                allow_wake=True,
+                                op_cap_sec=18.0,
+                                op_fn=lambda at, ht, to: self._run_io(
+                                    self.client.open_and_join_voice_call_sync,
+                                    cookies,
+                                    vm_id,
+                                    at,
+                                    ht,
+                                    offer_info=offer_info,
+                                    remote_call_id=remote_call_id,
+                                    client_session_id=client_session_id,
+                                    isolated_session=req.isolated_session,
+                                    transport_mode=req.transport_mode,
+                                    should_cancel=cancel_ev.is_set,
+                                    on_side_session_created=lambda sid: (
+                                        self.db.update_test_voice_call(
+                                            call_id,
+                                            {"muse_session_id": sid},
+                                            expected_states=(TestCallState.STARTING.value,),
+                                        )
+                                        is not None
+                                    ),
+                                    on_before_join=lambda: (
+                                        False
+                                        if cancel_ev.is_set()
+                                        else (
+                                            self.db.update_test_voice_call(
+                                                call_id,
+                                                {"join_sent": True, "started_at": time.time()},
+                                                expected_states=(TestCallState.STARTING.value,),
+                                            )
+                                            is not None
+                                        )
+                                    ),
+                                    timeout=to,
+                                ),
+                            )
+                except Exception as exc:
+                    if res and res.get("gw") is not None:
+                        try:
+                            res["gw"].close()
+                        except Exception:
+                            pass
+                    latest = self.db.get_test_voice_call(call_id)
+                    err_t = time.time()
+                    started_unknown = False
+                    if latest:
+                        if latest["join_sent"]:
+                            self.db.update_test_voice_call(
+                                call_id,
+                                {
+                                    "state": TestCallState.ENDING_CALL.value,
+                                    "ended_at": err_t,
+                                    "next_cleanup_at": err_t,
+                                    "last_error_code": type(exc).__name__[:40],
+                                },
+                            )
+                        elif latest.get("muse_session_id"):
+                            self.db.update_test_voice_call(
+                                call_id,
+                                {
+                                    "state": TestCallState.DELETING_SESSION.value,
+                                    "ended_at": err_t,
+                                    "next_cleanup_at": err_t,
+                                    "last_error_code": type(exc).__name__[:40],
+                                },
+                            )
+                        elif isinstance(exc, SessionStartUnknownError):
+                            self.db.update_test_voice_call(
+                                call_id,
+                                {
+                                    "state": TestCallState.START_UNKNOWN.value,
+                                    "last_error_code": "START_UNKNOWN",
+                                    "next_cleanup_at": None,
+                                },
+                            )
+                            started_unknown = True
+                        else:
+                            self.db.delete_test_voice_call(call_id)
+                    if isinstance(exc, CookieExpiredError):
+                        self._nudge_account_on_confirmed_cookie_expiry(account_id)
+                    elif isinstance(exc, RateLimitError):
+                        await self.limiter.on_rate_limit(exc.retry_after_sec)
+                    await self.broker.publish("system_updated", self.get_system_status().model_dump())
+                    if started_unknown:
+                        raise TestCallStartUnknownError(
+                            "Muse side-chat setup status is unknown; inspect or force-dismiss this call.",
+                            call_id=call_id,
+                        ) from exc
+                    if isinstance(exc, VoiceCallCancelledError):
+                        raise TestCallInvalidStateError(
+                            "Test call was cancelled during setup."
+                        ) from exc
+                    raise
+
+                assert res is not None
+                finish_now = time.time()
+                if cancel_ev.is_set():
+                    self.db.update_test_voice_call(
+                        call_id,
+                        {
+                            "state": TestCallState.ENDING_CALL.value,
+                            "ended_at": finish_now,
+                            "next_cleanup_at": finish_now,
+                            "last_error_code": "CANCELLED_DURING_SETUP",
+                        },
+                        expected_states=(TestCallState.STARTING.value,),
+                    )
+                    self._active_voice_gws[call_id] = _HeldVoiceGateway(
+                        gw=res["gw"],
+                        lock=threading.Lock(),
+                        last_ping_at=time.monotonic(),
+                    )
+                    await self.broker.publish("system_updated", self.get_system_status().model_dump())
+                    raise TestCallInvalidStateError("Test call was ended during setup.")
+
+                max_ends_at = finish_now + max_dur
+                expires_at = min(finish_now + ttl, max_ends_at)
+                activated = self.db.update_test_voice_call(
+                    call_id,
+                    {
+                        "state": TestCallState.ACTIVE.value,
+                        "started_at": res["started_at"],
+                        "last_heartbeat_at": finish_now,
+                        "expires_at": expires_at,
+                        "max_ends_at": max_ends_at,
+                    },
+                    expected_states=(TestCallState.STARTING.value,),
+                )
+                if activated is None:
+                    try:
+                        res["gw"].close()
+                    except Exception:
+                        pass
+                    self.db.update_test_voice_call(
+                        call_id,
+                        {
+                            "state": TestCallState.ENDING_CALL.value,
+                            "ended_at": finish_now,
+                            "next_cleanup_at": finish_now,
+                        },
+                    )
+                    await self._run_voice_cleanup_fresh_locked_call(call_id, allow_wake=True, interactive=True)
+                    raise TestCallInvalidStateError("Test call ended concurrently during setup.")
+
+                self._active_voice_gws[call_id] = _HeldVoiceGateway(
+                    gw=res["gw"],
+                    lock=threading.Lock(),
+                    last_ping_at=time.monotonic(),
+                )
+        finally:
+            self._voice_setup_cancels.pop(call_id, None)
+
+        ep = res.get("endpoint") or {}
+        reply_meta = res.get("reply_meta") or {}
+        return TestCallStartResponse(
+            call_id=call_id,
+            account_id=account_id,
+            vm_id=vm_id,
+            state=TestCallState.ACTIVE,
+            answer_sdp=res["answer_sdp"],
+            isolated_session=req.isolated_session,
+            muse_session_id=activated.get("muse_session_id"),
+            opus_pt=offer_info["opus_pt"],
+            opus_pt_matches_cosmos=offer_info["opus_pt_matches_cosmos"],
+            active_voice=res.get("active_voice"),
+            endpoint_meta={
+                "host": ep.get("host"),
+                "port": ep.get("port"),
+                "vip_type": ep.get("vip_type"),
+                "vip_ip4": reply_meta.get("vip_ip4") or ep.get("ip4"),
+                "vip_ip6": reply_meta.get("vip_ip6") or ep.get("ip6"),
+                "transport_mode": req.transport_mode,
+            },
+            heartbeat_interval_sec=self.settings.warden_test_call_heartbeat_interval_sec,
+            max_duration_sec=self.settings.warden_test_call_max_duration_sec,
+            expires_at=expires_at,
+            max_ends_at=max_ends_at,
+            server_now=finish_now,
+            woke_vm=woke_vm,
+            wake_ms=wake_ms,
+        )
+
+    async def heartbeat_test_call(self, call_id: str) -> TestCallHeartbeatResponse:
+        row = self.db.get_test_voice_call(call_id)
+        if not row:
+            raise TestCallNotFoundError(call_id)
+        if row["state"] != TestCallState.ACTIVE.value:
+            raise TestCallInvalidStateError(
+                f"Test call `{call_id}` is in state `{row['state']}`."
+            )
+        now = time.time()
+        if now >= row["expires_at"]:
+            raise TestCallInvalidStateError("Test call heartbeat lease has already expired.")
+        if now >= row["max_ends_at"]:
+            raise TestCallInvalidStateError("Test call reached maximum duration.")
+
+        new_expires = min(
+            now + float(self.settings.warden_test_call_heartbeat_ttl_sec),
+            row["max_ends_at"],
+        )
+        updated = self.db.update_test_voice_call(
+            call_id,
+            {"last_heartbeat_at": now, "expires_at": new_expires},
+            expected_states=(TestCallState.ACTIVE.value,),
+            require_unexpired_at=now,
+        )
+        if updated is None:
+            raise TestCallInvalidStateError("Test call expired or ended concurrently.")
+
+        gateway_alive = True
+        held = self._active_voice_gws.get(call_id)
+        if held is None:
+            gateway_alive = False
+        elif time.monotonic() - held.last_ping_at >= 45.0:
+            def _ping_if_free() -> bool:
+                if not held.lock.acquire(blocking=False):
+                    return True
+                try:
+                    ok = self.client.ping_voice_gateway_sync(held.gw, timeout=5.0)
+                    if ok:
+                        held.last_ping_at = time.monotonic()
+                    return ok
+                finally:
+                    held.lock.release()
+
+            gateway_alive = await self._run_io(_ping_if_free)
+
+        return TestCallHeartbeatResponse(
+            call_id=call_id,
+            state=TestCallState.ACTIVE,
+            expires_at=updated["expires_at"],
+            max_ends_at=updated["max_ends_at"],
+            server_now=now,
+            gateway_alive=gateway_alive,
+        )
+
+    @staticmethod
+    def _row_to_test_call_status(row: dict[str, Any]) -> TestCallStatusResponse:
+        state = TestCallState(row["state"])
+        return TestCallStatusResponse(
+            call_id=row["call_id"],
+            account_id=row["account_id"],
+            vm_id=row["vm_id"],
+            state=state,
+            isolated_session=row["isolated_session"],
+            muse_session_id=row.get("muse_session_id"),
+            join_sent=row["join_sent"],
+            pending_cleanup=state
+            in (
+                TestCallState.ENDING_CALL,
+                TestCallState.DELETING_SESSION,
+                TestCallState.START_UNKNOWN,
+            ),
+            expires_at=row["expires_at"],
+            max_ends_at=row["max_ends_at"],
+            last_error_code=row.get("last_error_code"),
+        )
+
+    def get_test_call_status(self, call_id: str) -> TestCallStatusResponse:
+        row = self.db.get_test_voice_call(call_id)
+        if not row:
+            raise TestCallNotFoundError(call_id)
+        return self._row_to_test_call_status(row)
+
+    def lookup_test_call(
+        self, account_id: str, client_call_key: str | None = None
+    ) -> TestCallStatusResponse:
+        if not self.db.get_account(account_id):
+            raise AccountNotFoundError(account_id)
+        if client_call_key:
+            row = self.db.get_test_voice_call_by_account_and_key(account_id, client_call_key)
+        else:
+            row = self.db.get_latest_test_voice_call_for_account(account_id)
+        if not row:
+            raise TestCallNotFoundError(client_call_key or account_id)
+        return self._row_to_test_call_status(row)
+
+    async def end_test_call(
+        self, call_id: str, *, force_dismiss_unknown: bool = False
+    ) -> TestCallEndResponse:
+        return await self._run_shielded_voice_call(
+            self._end_test_call_impl(
+                call_id, force_dismiss_unknown=force_dismiss_unknown
+            )
+        )
+
+    async def _end_test_call_impl(
+        self, call_id: str, *, force_dismiss_unknown: bool = False
+    ) -> TestCallEndResponse:
+        cancel_ev = self._voice_setup_cancels.get(call_id)
+        if cancel_ev is not None:
+            cancel_ev.set()
+        async with self._voice_call_lock(call_id):
+            held = self._active_voice_gws.pop(call_id, None)
+            row = self.db.get_test_voice_call(call_id)
+            if not row:
+                if held is not None:
+                    try:
+                        held.gw.close()
+                    except Exception:
+                        pass
+                return TestCallEndResponse(
+                    call_id=call_id,
+                    ended=True,
+                    deleted=True,
+                    state="deleted",
+                    pending_cleanup=False,
+                )
+
+            if row["state"] == TestCallState.START_UNKNOWN.value:
+                if force_dismiss_unknown:
+                    self.db.delete_test_voice_call(call_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    return TestCallEndResponse(
+                        call_id=call_id,
+                        ended=True,
+                        deleted=True,
+                        state="deleted",
+                        pending_cleanup=False,
+                    )
+                return TestCallEndResponse(
+                    call_id=call_id,
+                    ended=True,
+                    deleted=False,
+                    state=TestCallState.START_UNKNOWN.value,
+                    pending_cleanup=True,
+                    error_code="START_UNKNOWN",
+                )
+
+            now = time.time()
+            ended_at = row.get("ended_at") or now
+            if row["state"] in (
+                TestCallState.STARTING.value,
+                TestCallState.ACTIVE.value,
+            ):
+                sid = (row.get("muse_session_id") or "").strip() or None
+                if row["join_sent"]:
+                    self.db.update_test_voice_call(
+                        call_id,
+                        {
+                            "state": TestCallState.ENDING_CALL.value,
+                            "ended_at": ended_at,
+                            "cleanup_attempts": 0,
+                            "next_cleanup_at": now,
+                        },
+                        expected_states=(
+                            TestCallState.STARTING.value,
+                            TestCallState.ACTIVE.value,
+                        ),
+                    )
+                elif row["isolated_session"] and sid:
+                    self.db.update_test_voice_call(
+                        call_id,
+                        {
+                            "state": TestCallState.DELETING_SESSION.value,
+                            "ended_at": ended_at,
+                            "cleanup_attempts": 0,
+                            "next_cleanup_at": now,
+                        },
+                        expected_states=(
+                            TestCallState.STARTING.value,
+                            TestCallState.ACTIVE.value,
+                        ),
+                    )
+                else:
+                    if held is not None:
+                        try:
+                            held.gw.close()
+                        except Exception:
+                            pass
+                    self.db.delete_test_voice_call(call_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    return TestCallEndResponse(
+                        call_id=call_id,
+                        ended=True,
+                        deleted=True,
+                        state="deleted",
+                        pending_cleanup=False,
+                    )
+            elif row["state"] in (
+                TestCallState.ENDING_CALL.value,
+                TestCallState.DELETING_SESSION.value,
+            ):
+                updated_retry = self.db.update_test_voice_call(
+                    call_id,
+                    {
+                        "cleanup_attempts": 0,
+                        "next_cleanup_at": now,
+                        "last_error_code": None,
+                    },
+                    expected_states=(
+                        TestCallState.ENDING_CALL.value,
+                        TestCallState.DELETING_SESSION.value,
+                    ),
+                )
+                if updated_retry is not None:
+                    row = updated_retry
+
+            row = self.db.get_test_voice_call(call_id)
+            if not row:
+                if held is not None:
+                    try:
+                        held.gw.close()
+                    except Exception:
+                        pass
+                return TestCallEndResponse(
+                    call_id=call_id,
+                    ended=True,
+                    deleted=True,
+                    state="deleted",
+                    pending_cleanup=False,
+                )
+
+            if held is not None:
+                def _fast_teardown_on_held(cur_row: dict[str, Any]) -> tuple[str, str | None]:
+                    with held.lock:
+                        cur_state = cur_row["state"]
+                        try:
+                            sid = (cur_row.get("muse_session_id") or "").strip() or None
+                            if cur_state == TestCallState.ENDING_CALL.value:
+                                self.client.end_voice_call_on_gw_sync(
+                                    held.gw,
+                                    remote_call_id=cur_row["remote_call_id"],
+                                    client_session_id=cur_row["client_session_id"],
+                                    started_at=cur_row.get("started_at") or cur_row["created_at"],
+                                    ended_at=cur_row.get("ended_at") or time.time(),
+                                    thread_id=sid if cur_row["isolated_session"] else None,
+                                    timeout=10.0,
+                                )
+                                if cur_row["isolated_session"] and sid:
+                                    cur_state = TestCallState.DELETING_SESSION.value
+                                    self.db.update_test_voice_call(
+                                        call_id,
+                                        {
+                                            "state": TestCallState.DELETING_SESSION.value,
+                                            "cleanup_attempts": 0,
+                                            "next_cleanup_at": time.time(),
+                                            "last_error_code": None,
+                                        },
+                                        expected_states=(TestCallState.ENDING_CALL.value,),
+                                    )
+                                else:
+                                    return "deleted", None
+                            if cur_state == TestCallState.DELETING_SESSION.value:
+                                if not (cur_row["isolated_session"] and sid):
+                                    return "deleted", None
+                                ok = self.client.delete_voice_session_on_gw_sync(
+                                    held.gw, sid, timeout=10.0
+                                )
+                                if ok:
+                                    return "deleted", None
+                                return TestCallState.DELETING_SESSION.value, "SESSION_ACTIVE_CONFLICT"
+                            return cur_state, None
+                        except Exception as exc:
+                            return cur_state, type(exc).__name__[:40]
+                        finally:
+                            held.gw.close()
+
+                fast_state, _fast_err = await self._run_io(_fast_teardown_on_held, row)
+                if fast_state == "deleted":
+                    self.db.delete_test_voice_call(call_id)
+                    await self.broker.publish(
+                        "system_updated", self.get_system_status().model_dump()
+                    )
+                    return TestCallEndResponse(
+                        call_id=call_id,
+                        ended=True,
+                        deleted=True,
+                        state="deleted",
+                        pending_cleanup=False,
+                    )
+
+            deleted, final_state, err_code = await self._run_voice_cleanup_fresh_locked_call(
+                call_id, allow_wake=True, interactive=True
+            )
+            await self.broker.publish("system_updated", self.get_system_status().model_dump())
+            return TestCallEndResponse(
+                call_id=call_id,
+                ended=True,
+                deleted=deleted,
+                state=final_state,
+                pending_cleanup=not deleted,
+                error_code=err_code,
+            )
+
+    async def _run_voice_cleanup_fresh(
+        self,
+        call_id: str,
+        *,
+        allow_wake: bool = True,
+        interactive: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        async with self._voice_call_lock(call_id):
+            return await self._run_voice_cleanup_fresh_locked_call(
+                call_id, allow_wake=allow_wake, interactive=interactive
+            )
+
+    async def _run_voice_cleanup_fresh_locked_call(
+        self,
+        call_id: str,
+        *,
+        allow_wake: bool = True,
+        interactive: bool = False,
+    ) -> tuple[bool, str, str | None]:
+        row = self.db.get_test_voice_call(call_id)
+        if not row:
+            return True, "deleted", None
+        account_id = row["account_id"]
+        slot = (
+            self.limiter.interactive_slot()
+            if interactive
+            else self.limiter.background_slot()
+        )
+        async with slot:
+            async with self._runtime(account_id).lock:
+                acc = self.db.get_account(account_id)
+                if not acc:
+                    self.db.delete_test_voice_call(call_id)
+                    return True, "deleted", None
+                return await self._attempt_voice_cleanup_fresh_locked(
+                    call_id, acc, allow_wake=allow_wake
+                )
+
+    async def _attempt_voice_cleanup_fresh_locked(
+        self,
+        call_id: str,
+        account_row: dict[str, Any],
+        *,
+        allow_wake: bool,
+    ) -> tuple[bool, str, str | None]:
+        latest = self.db.get_test_voice_call(call_id)
+        if not latest:
+            return True, "deleted", None
+        state = latest["state"]
+        if state not in (
+            TestCallState.ENDING_CALL.value,
+            TestCallState.DELETING_SESSION.value,
+        ):
+            return False, state, latest.get("last_error_code")
+
+        account_id = account_row["id"]
+        vm_id = latest["vm_id"]
+        sid = (latest.get("muse_session_id") or "").strip() or None
+        cookies = self.secret_box.decrypt_str(account_row["cookies_enc"])
+        deadline = time.monotonic() + 25.0
+        attempts_so_far = int(latest.get("cleanup_attempts") or 0)
+
+        try:
+            if state == TestCallState.ENDING_CALL.value:
+                await self._execute_with_bounded_wake(
+                    account_id=account_id,
+                    row=account_row,
+                    cookies=cookies,
+                    vm_id=vm_id,
+                    deadline=deadline,
+                    wake_cap_sec=12.0,
+                    allow_wake=allow_wake,
+                    op_cap_sec=10.0,
+                    op_fn=lambda at, ht, to: self._run_io(
+                        self.client.end_voice_call_fresh_sync,
+                        cookies,
+                        vm_id,
+                        at,
+                        ht,
+                        remote_call_id=latest["remote_call_id"],
+                        client_session_id=latest["client_session_id"],
+                        started_at=latest.get("started_at") or latest["created_at"],
+                        ended_at=latest.get("ended_at") or time.time(),
+                        thread_id=sid if latest["isolated_session"] else None,
+                        timeout=to,
+                    ),
+                )
+                if latest["isolated_session"] and sid:
+                    state = TestCallState.DELETING_SESSION.value
+                    attempts_so_far = 0
+                    self.db.update_test_voice_call(
+                        call_id,
+                        {
+                            "state": state,
+                            "cleanup_attempts": 0,
+                            "next_cleanup_at": time.time(),
+                            "last_error_code": None,
+                        },
+                        expected_states=(TestCallState.ENDING_CALL.value,),
+                    )
+                else:
+                    self.db.delete_test_voice_call(call_id)
+                    return True, "deleted", None
+
+            if state == TestCallState.DELETING_SESSION.value:
+                if not (latest["isolated_session"] and sid):
+                    self.db.delete_test_voice_call(call_id)
+                    return True, "deleted", None
+                deleted_ok, _, _ = await self._execute_with_bounded_wake(
+                    account_id=account_id,
+                    row=account_row,
+                    cookies=cookies,
+                    vm_id=vm_id,
+                    deadline=deadline,
+                    wake_cap_sec=12.0,
+                    allow_wake=allow_wake,
+                    op_cap_sec=10.0,
+                    op_fn=lambda at, ht, to: self._run_io(
+                        self.client.delete_voice_session_fresh_sync,
+                        cookies,
+                        vm_id,
+                        at,
+                        ht,
+                        sid,
+                        to,
+                    ),
+                )
+                if deleted_ok:
+                    self.db.delete_test_voice_call(call_id)
+                    return True, "deleted", None
+                raise TransientGatewayError("Side chat still busy during voice cleanup")
+        except CookieExpiredError:
+            self._nudge_account_on_confirmed_cookie_expiry(account_id)
+            self.db.update_test_voice_call(
+                call_id,
+                {"next_cleanup_at": None, "last_error_code": "COOKIE_EXPIRED"},
+            )
+            return False, state, "COOKIE_EXPIRED"
+        except RateLimitError as rl_exc:
+            await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
+            delay = min(600.0, float(rl_exc.retry_after_sec or 30.0))
+            attempts = attempts_so_far + 1
+            self.db.update_test_voice_call(
+                call_id,
+                {
+                    "cleanup_attempts": attempts,
+                    "next_cleanup_at": time.time() + delay,
+                    "last_error_code": "RATE_LIMIT",
+                },
+            )
+            return False, state, "RATE_LIMIT"
+        except Exception as exc:
+            attempts = attempts_so_far + 1
+            err_code = type(exc).__name__[:40]
+            if attempts >= 12:
+                self.db.update_test_voice_call(
+                    call_id,
+                    {
+                        "cleanup_attempts": attempts,
+                        "next_cleanup_at": None,
+                        "last_error_code": err_code,
+                    },
+                )
+                logger.warning(
+                    "Voice call cleanup exhausted retries for %s (%s): %s",
+                    call_id,
+                    account_id,
+                    err_code,
+                )
+                return False, state, err_code
+            backoff = min(600.0, float(5 * (1 << min(attempts - 1, 7))))
+            self.db.update_test_voice_call(
+                call_id,
+                {
+                    "cleanup_attempts": attempts,
+                    "next_cleanup_at": time.time() + backoff,
+                    "last_error_code": err_code,
+                },
+            )
+            return False, state, err_code
+        return False, state, None
+
+    async def sweep_test_voice_calls(self, now: float | None = None) -> int:
+        """Expire stale/max-duration voice calls and retry deferred cleanups."""
+        now = time.time() if now is None else now
+        cleaned = 0
+        changed = False
+
+        for row in self.db.list_expired_test_voice_calls(now):
+            res = await self.end_test_call(row["call_id"])
+            changed = True
+            if res.deleted:
+                cleaned += 1
+
+        for row in self.db.list_due_test_voice_call_cleanups(now):
+            acc = self.db.get_account(row["account_id"])
+            if acc and acc["status"] == AccountStatus.COOKIE_EXPIRED.value:
+                continue
+            deleted, _, _ = await self._run_voice_cleanup_fresh(
+                row["call_id"], allow_wake=True, interactive=False
+            )
+            changed = True
+            if deleted:
+                cleaned += 1
+
+        self._prune_voice_call_locks()
         if changed:
             await self.broker.publish("system_updated", self.get_system_status().model_dump())
         return cleaned

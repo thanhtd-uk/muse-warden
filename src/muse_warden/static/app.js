@@ -53,6 +53,81 @@ function newChatState(gen = 0, accountId = "", open = false) {
   };
 }
 
+function newCallState(gen = 0, accountId = "", open = false) {
+  return {
+    gen,
+    open,
+    secureContext: Boolean(window.isSecureContext),
+    accountId,
+    pickerSearch: "",
+    callId: null,
+    clientCallKey: null,
+    museSessionId: null,
+    isolatedSession: true,
+    phase: "idle",
+    ending: false,
+    errorMsg: "",
+    pendingCleanupMsg: "",
+    cleanupDeferred: false,
+    cleanupDeferredState: "",
+    lastWakeMs: null,
+    capabilitiesLoading: false,
+    capabilities: null,
+    activeVoiceName: "",
+    opusPt: null,
+    opusPtMatchesCosmos: true,
+    gatewayAlive: true,
+    needsAudioTap: false,
+    hasLocalMic: false,
+    muted: false,
+    micLevelPct: 0,
+    mics: [],
+    selectedMicId: "",
+    startedAtMs: 0,
+    elapsedSec: 0,
+    leaseDeadlineMs: 0,
+    maxDeadlineMs: 0,
+    iceState: "new",
+    dtlsState: "new",
+    pcState: "new",
+    showDiagnostics: false,
+    stats: { pair: "—", rttJitter: "—", stun: "—", rtp: "—" },
+    pc: null,
+    localStream: null,
+    audioCtx: null,
+    meterTimer: null,
+    statsTimer: null,
+    clockTimer: null,
+    heartbeatTimer: null,
+    disconnectGraceTimer: null,
+  };
+}
+
+function makeCallIdempotencyKey() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  return "ck-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+
+function preferOpusOnPeer(pc) {
+  try {
+    if (!pc || typeof pc.getTransceivers !== "function") return;
+    if (!window.RTCRtpSender || typeof RTCRtpSender.getCapabilities !== "function") return;
+    const caps = RTCRtpSender.getCapabilities("audio");
+    if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+    const opus = caps.codecs.filter((c) => (c.mimeType || "").toLowerCase() === "audio/opus");
+    const rest = caps.codecs.filter((c) => (c.mimeType || "").toLowerCase() !== "audio/opus");
+    if (opus.length === 0) return;
+    const ordered = [...opus, ...rest];
+    for (const tr of pc.getTransceivers()) {
+      if (typeof tr.setCodecPreferences === "function") {
+        tr.setCodecPreferences(ordered);
+      }
+    }
+  } catch (_) {}
+}
+
 function sameChatMessage(draft, id, seq) {
   if (draft.id && id) return draft.id === id;
   return draft.seq != null && draft.seq === seq;
@@ -80,6 +155,7 @@ document.addEventListener("alpine:init", () => {
       total_accounts: 0,
       wake_all: { running: false, total: 0, completed: 0, succeeded: 0, failed: 0 },
       test_chat_pending_cleanup: 0,
+      test_call_pending_cleanup: 0,
     },
     sseConnected: false,
     filterStatus: "ALL",
@@ -119,9 +195,13 @@ document.addEventListener("alpine:init", () => {
     eventsGen: 0,
 
     chatState: newChatState(),
+    callState: newCallState(),
 
     async init() {
-      window.addEventListener("pagehide", () => this.cleanupTestChatOnUnload());
+      window.addEventListener("pagehide", () => {
+        this.cleanupTestChatOnUnload();
+        this.cleanupTestCallOnUnload();
+      });
       await this.refreshAll();
       this.connectSse();
       setInterval(() => {
@@ -140,15 +220,33 @@ document.addEventListener("alpine:init", () => {
         headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
         ...opts,
       });
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (!ctype.includes("application/json") && (res.redirected || ctype.includes("text/html"))) {
+        const err = new Error("Session expired; please re-authenticate.");
+        err.status = 401;
+        err.authRequired = true;
+        throw err;
+      }
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
+        let payload = null;
         try {
-          const j = await res.json();
-          if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+          payload = await res.json();
+          if (payload && payload.detail) {
+            detail = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail);
+          }
         } catch (_) {}
         const err = new Error(detail);
         err.status = res.status;
         err.chatCode = res.headers.get("X-Test-Chat-Error");
+        err.callId = payload?.call_id || res.headers.get("X-Test-Call-Id") || null;
+        err.callState = payload?.state || null;
+        err.errorCode = payload?.error_code || null;
+        throw err;
+      }
+      if (!ctype.includes("application/json")) {
+        const err = new Error("Unexpected non-JSON API response.");
+        err.status = res.status;
         throw err;
       }
       return res.json();
@@ -1472,6 +1570,708 @@ document.addEventListener("alpine:init", () => {
       try {
         fetch(`/api/test-chat/${encodeURIComponent(cid)}`, {
           method: "DELETE",
+          keepalive: true,
+          credentials: "same-origin",
+        }).catch(() => {});
+      } catch (_) {}
+    },
+
+    // -- Ephemeral Test Call (Cosmos WebRTC) --------------------------------
+
+    get callAccount() {
+      if (!this.callState.accountId) return null;
+      return this.accounts.find((a) => a.id === this.callState.accountId) || null;
+    },
+
+    get filteredCallAliveAccounts() {
+      const q = this.callState.pickerSearch.trim().toLowerCase();
+      return this.aliveAccounts.filter((a) => {
+        if (a.id === this.callState.accountId) return true;
+        if (!q) return true;
+        return a.id.toLowerCase().includes(q) || a.name.toLowerCase().includes(q);
+      });
+    },
+
+    get callHasRemoteSession() {
+      if (this.callState.cleanupDeferred) return true;
+      return Boolean(
+        this.callState.callId ||
+          this.callState.phase === "starting" ||
+          this.callState.phase === "connecting" ||
+          this.callState.phase === "live"
+      );
+    },
+
+    get callActive() {
+      return this.callState.open && !this.callState.ending && !this.callState.cleanupDeferred;
+    },
+
+    get callCanStart() {
+      const acc = this.callAccount;
+      return Boolean(
+        this.callState.secureContext &&
+          acc &&
+          acc.enabled &&
+          acc.status === "ALIVE" &&
+          this.callState.open &&
+          (this.callState.phase === "idle" || this.callState.phase === "error") &&
+          !this.callState.ending &&
+          !this.callState.cleanupDeferred
+      );
+    },
+
+    get callDurationFormatted() {
+      const s = Math.max(0, Number(this.callState.elapsedSec || 0));
+      return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+    },
+
+    get callPhaseLabel() {
+      const p = this.callState.phase;
+      if (p === "live") return "Live";
+      if (p === "connecting") return "Connecting…";
+      if (p === "starting") return "Signaling…";
+      if (p === "ending") return "Ending…";
+      if (p === "cleanup_pending") return "Cleanup pending";
+      if (p === "disconnected") return "ICE disconnected";
+      if (p === "error") return "Error";
+      return "Ready";
+    },
+
+    get callPhaseBadgeClass() {
+      const p = this.callState.phase;
+      if (p === "live") return "badge-ALIVE";
+      if (p === "connecting" || p === "starting" || p === "ending" || p === "cleanup_pending") {
+        return "badge-WAKING";
+      }
+      if (p === "disconnected" || p === "error") return "badge-ERROR";
+      return "badge-NEW";
+    },
+
+    stopCallMedia() {
+      clearInterval(this.callState.meterTimer);
+      this.callState.meterTimer = null;
+      clearInterval(this.callState.statsTimer);
+      this.callState.statsTimer = null;
+      clearInterval(this.callState.clockTimer);
+      this.callState.clockTimer = null;
+      clearInterval(this.callState.heartbeatTimer);
+      this.callState.heartbeatTimer = null;
+      clearTimeout(this.callState.disconnectGraceTimer);
+      this.callState.disconnectGraceTimer = null;
+      this.callState.leaseDeadlineMs = 0;
+      this.callState.maxDeadlineMs = 0;
+      this.callState.micLevelPct = 0;
+      if (this.callState.audioCtx) {
+        this.callState.audioCtx.close().catch(() => {});
+        this.callState.audioCtx = null;
+      }
+      if (this.callState.localStream) {
+        for (const t of this.callState.localStream.getTracks()) {
+          try { t.stop(); } catch (_) {}
+        }
+        this.callState.localStream = null;
+      }
+      if (this.callState.pc) {
+        try { this.callState.pc.close(); } catch (_) {}
+        this.callState.pc = null;
+      }
+      const audioEl = this.$refs.callRemoteAudio;
+      if (audioEl) {
+        try { audioEl.pause(); } catch (_) {}
+        audioEl.srcObject = null;
+      }
+      this.callState.hasLocalMic = false;
+      this.callState.muted = false;
+      this.callState.needsAudioTap = false;
+    },
+
+    updateCallDeadlines(expiresAt, maxEndsAt, serverNow) {
+      const refSec = Number.isFinite(Number(serverNow)) ? Number(serverNow) : Date.now() / 1000;
+      const nowMs = Date.now();
+      if (Number.isFinite(Number(expiresAt))) {
+        this.callState.leaseDeadlineMs = nowMs + Math.max(0, (Number(expiresAt) - refSec) * 1000);
+      }
+      if (Number.isFinite(Number(maxEndsAt))) {
+        this.callState.maxDeadlineMs = nowMs + Math.max(0, (Number(maxEndsAt) - refSec) * 1000);
+      }
+    },
+
+    applyFoundCallStatus(found, customMsg = "") {
+      if (!found || !found.call_id) return;
+      this.callState.callId = found.call_id;
+      this.callState.museSessionId = found.muse_session_id || null;
+      this.callState.isolatedSession = Boolean(found.isolated_session);
+      this.callState.phase = "cleanup_pending";
+      this.callState.cleanupDeferred = true;
+      this.callState.cleanupDeferredState = found.state || "";
+      if (customMsg) {
+        this.callState.pendingCleanupMsg = customMsg;
+      } else if (found.state === "start_unknown") {
+        this.callState.pendingCleanupMsg = "Call setup status unknown; cleanup cannot be confirmed.";
+      } else if (found.state === "active" || found.state === "starting") {
+        this.callState.pendingCleanupMsg = "An active or starting call exists on the server; hang up to clear it.";
+      } else {
+        this.callState.pendingCleanupMsg = "Cleanup pending; retry or wait for background scheduler.";
+      }
+    },
+
+    async reconcileCallAfterStartFailure(myGen, accId, clientCallKey, err) {
+      if (myGen !== this.callState.gen) return;
+      let found = null;
+      if (err && err.callId && err.callState) {
+        found = {
+          call_id: err.callId,
+          state: err.callState,
+          isolated_session: this.callState.isolatedSession,
+          muse_session_id: null,
+        };
+      } else if (accId && clientCallKey) {
+        try {
+          found = await this.api(
+            `/api/test-call/accounts/${encodeURIComponent(accId)}/lookup?client_call_key=${encodeURIComponent(clientCallKey)}`
+          );
+        } catch (_) {
+          found = null;
+        }
+      }
+      if (myGen !== this.callState.gen || !found) return;
+      if (found.state === "active" || found.state === "starting") {
+        this.callState.callId = found.call_id;
+        this.callState.museSessionId = found.muse_session_id || null;
+        await this.endTestCall(false, "Call started on server after network timeout; ended automatically.");
+        return;
+      }
+      this.applyFoundCallStatus(found);
+    },
+
+    resetCallState(accountId = "", open = true) {
+      this.stopCallMedia();
+      const nextGen = (this.callState.gen || 0) + 1;
+      this.callState = newCallState(nextGen, accountId, open);
+    },
+
+    async openTestCall(acc) {
+      if (this.callState.open && this.callState.cleanupDeferred) return;
+      if (this.callState.open && this.callHasRemoteSession && (!acc || acc.id !== this.callState.accountId)) {
+        this.toast("Hang up the active Test Call first.");
+        return;
+      }
+      if (this.callState.open && acc && acc.id === this.callState.accountId) {
+        return;
+      }
+      this.resetCallState(acc ? acc.id : "", true);
+      this.refreshCallMics().catch(() => {});
+      if (acc) {
+        await this.checkCallCapabilities();
+      }
+    },
+
+    async onCallAccountPicked() {
+      this.callState.errorMsg = "";
+      this.callState.capabilities = null;
+      this.callState.activeVoiceName = "";
+      if (this.callState.accountId) {
+        await this.checkCallCapabilities();
+      }
+    },
+
+    async closeCleanCallDrawer() {
+      if (this.callState.ending) return;
+      if (this.callHasRemoteSession) {
+        await this.endTestCall(false);
+        return;
+      }
+      this.resetCallState("", false);
+    },
+
+    async refreshCallMics() {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") return;
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const prev = this.callState.selectedMicId;
+      const mics = devs
+        .filter((d) => d.kind === "audioinput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Microphone ${idx + 1}`,
+        }));
+      this.callState.mics = mics;
+      if (prev && mics.some((m) => m.deviceId === prev)) {
+        this.callState.selectedMicId = prev;
+      }
+    },
+
+    async checkCallCapabilities() {
+      if (!this.callState.accountId || !this.callState.open) return;
+      const myGen = this.callState.gen;
+      const accId = this.callState.accountId;
+      this.callState.capabilitiesLoading = true;
+      this.callState.errorMsg = "";
+      try {
+        const res = await this.api(`/api/test-call/accounts/${encodeURIComponent(accId)}/capabilities`);
+        if (myGen !== this.callState.gen || this.callState.accountId !== accId) return;
+        this.callState.capabilities = res;
+        this.callState.activeVoiceName = res.active_voice?.voice_name || "";
+        if (res.woke_vm && res.wake_ms != null) {
+          this.callState.lastWakeMs = res.wake_ms;
+        }
+        if (!this.callHasRemoteSession && (this.callState.phase === "idle" || this.callState.phase === "error")) {
+          try {
+            const existing = await this.api(`/api/test-call/accounts/${encodeURIComponent(accId)}/lookup`);
+            if (myGen === this.callState.gen && this.callState.accountId === accId && existing) {
+              this.applyFoundCallStatus(existing);
+            }
+          } catch (_) {}
+        }
+      } catch (err) {
+        if (myGen !== this.callState.gen || this.callState.accountId !== accId) return;
+        this.callState.capabilities = null;
+        this.callState.errorMsg = `Voice check failed: ${err.message}`;
+      } finally {
+        if (myGen === this.callState.gen) {
+          this.callState.capabilitiesLoading = false;
+        }
+      }
+    },
+
+    startCallMicMeter(myGen, stream) {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        const ctx = new Ctx();
+        this.callState.audioCtx = ctx;
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        const meterTimer = setInterval(() => {
+          if (myGen !== this.callState.gen || !this.callState.open) return;
+          analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / buf.length);
+          this.callState.micLevelPct = Math.min(100, Math.round(rms * 280));
+        }, 90);
+        this.callState.meterTimer = meterTimer;
+        return { ctx, meterTimer };
+      } catch (_) {
+        return null;
+      }
+    },
+
+    startCallStatsLoop(myGen, peer) {
+      this.callState.statsTimer = setInterval(async () => {
+        if (myGen !== this.callState.gen || !peer || this.callState.pc !== peer) return;
+        try {
+          const stats = await peer.getStats();
+          let selectedPair = null;
+          const locals = new Map();
+          const remotes = new Map();
+          let outStat = null;
+          let inStat = null;
+          let dtlsState = "—";
+          stats.forEach((r) => {
+            if (r.type === "local-candidate") locals.set(r.id, r);
+            else if (r.type === "remote-candidate") remotes.set(r.id, r);
+            else if (r.type === "candidate-pair" && (r.nominated || r.state === "succeeded")) {
+              selectedPair = r;
+            } else if (r.type === "transport") {
+              dtlsState = r.dtlsState || "—";
+              if (!selectedPair && r.selectedCandidatePairId) {
+                selectedPair = stats.get(r.selectedCandidatePairId);
+              }
+            } else if (r.type === "outbound-rtp" && r.kind === "audio") {
+              outStat = r;
+            } else if (r.type === "inbound-rtp" && r.kind === "audio") {
+              inStat = r;
+            }
+          });
+          if (myGen !== this.callState.gen) return;
+          this.callState.dtlsState = dtlsState;
+          if (selectedPair) {
+            const lc = locals.get(selectedPair.localCandidateId);
+            const rc = remotes.get(selectedPair.remoteCandidateId);
+            const lTxt = lc ? `${lc.protocol}:${lc.address || lc.ip}:${lc.port}` : "?";
+            const rTxt = rc ? `${rc.protocol}:${rc.address || rc.ip}:${rc.port}` : "?";
+            const rtt = selectedPair.currentRoundTripTime != null
+              ? Math.round(selectedPair.currentRoundTripTime * 1000) + "ms"
+              : "—";
+            const jit = inStat?.jitter != null ? Math.round(inStat.jitter * 1000) + "ms" : "—";
+            this.callState.stats = {
+              pair: `${lTxt} -> ${rTxt}`,
+              rttJitter: `${rtt} / ${jit}`,
+              stun: `${selectedPair.requestsSent ?? 0} / ${selectedPair.responsesReceived ?? 0} / ${selectedPair.consentRequestsSent ?? 0}`,
+              rtp: `in ${inStat?.packetsReceived ?? 0} / out ${outStat?.packetsSent ?? 0}`,
+            };
+          }
+        } catch (_) {}
+      }, 1000);
+    },
+
+    startCallHeartbeatLoop(myGen, callId, intervalSec) {
+      const ms = Math.max(5000, Number(intervalSec || 20) * 1000);
+      this.callState.heartbeatTimer = setInterval(async () => {
+        if (myGen !== this.callState.gen || this.callState.callId !== callId || this.callState.ending) {
+          return;
+        }
+        try {
+          const hb = await this.api(`/api/test-call/${encodeURIComponent(callId)}/heartbeat`, {
+            method: "POST",
+          });
+          if (myGen !== this.callState.gen || this.callState.callId !== callId) return;
+          this.callState.gatewayAlive = hb.gateway_alive !== false;
+          this.updateCallDeadlines(hb.expires_at, hb.max_ends_at, hb.server_now);
+        } catch (err) {
+          if (myGen !== this.callState.gen || this.callState.callId !== callId) return;
+          if (err.status === 401 || err.status === 403 || err.authRequired) {
+            this.stopCallMedia();
+            await this.endTestCall(false, "Authentication expired; microphone stopped.");
+            return;
+          }
+          if (err.status === 404 || err.status === 409) {
+            this.stopCallMedia();
+            await this.endTestCall(
+              false,
+              err.status === 404 ? "Call ended on server; microphone stopped." : (err.message || "Call lease ended; microphone stopped.")
+            );
+            return;
+          }
+          this.callState.gatewayAlive = false;
+        }
+      }, ms);
+    },
+
+    async startTestCall() {
+      if (!this.callCanStart) return;
+      const myGen = ++this.callState.gen;
+      const accId = this.callState.accountId;
+      const isolated = Boolean(this.callState.isolatedSession);
+      const clientCallKey = makeCallIdempotencyKey();
+      this.callState.clientCallKey = clientCallKey;
+      this.callState.errorMsg = "";
+      this.callState.pendingCleanupMsg = "";
+      this.callState.gatewayAlive = true;
+      this.callState.opusPt = null;
+      this.callState.opusPtMatchesCosmos = true;
+      this.callState.elapsedSec = 0;
+      this.callState.phase = "starting";
+
+      // Synchronously attach remote stream and unlock audio element within user click gesture
+      const remoteStream = new MediaStream();
+      const audioEl = this.$refs.callRemoteAudio;
+      if (audioEl) {
+        audioEl.srcObject = remoteStream;
+        audioEl.play().catch(() => {});
+      }
+
+      let ownStream = null;
+      let ownPeer = null;
+      let ownMeter = null;
+      let admittedCallId = null;
+
+      const cleanupOwnAttempt = () => {
+        if (ownMeter) {
+          clearInterval(ownMeter.meterTimer);
+          try { ownMeter.ctx.close().catch(() => {}); } catch (_) {}
+          if (this.callState.meterTimer === ownMeter.meterTimer) this.callState.meterTimer = null;
+          if (this.callState.audioCtx === ownMeter.ctx) this.callState.audioCtx = null;
+          ownMeter = null;
+        }
+        if (ownStream) {
+          for (const t of ownStream.getTracks()) {
+            try { t.stop(); } catch (_) {}
+          }
+          if (this.callState.localStream === ownStream) this.callState.localStream = null;
+          ownStream = null;
+        }
+        if (ownPeer) {
+          try { ownPeer.close(); } catch (_) {}
+          if (this.callState.pc === ownPeer) this.callState.pc = null;
+          ownPeer = null;
+        }
+      };
+
+      const sendBeaconEnd = (cid) => {
+        if (!cid) return;
+        fetch(`/api/test-call/${encodeURIComponent(cid)}/end`, {
+          method: "POST",
+          keepalive: true,
+          credentials: "same-origin",
+        }).catch(() => {});
+      };
+
+      try {
+        const micId = this.callState.selectedMicId;
+        ownStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...(micId ? { deviceId: { exact: micId } } : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (myGen !== this.callState.gen) {
+          cleanupOwnAttempt();
+          return;
+        }
+        this.callState.localStream = ownStream;
+        this.callState.hasLocalMic = true;
+        this.refreshCallMics().catch(() => {});
+        ownMeter = this.startCallMicMeter(myGen, ownStream);
+
+        ownPeer = new RTCPeerConnection({ iceServers: [] });
+        if (myGen !== this.callState.gen) {
+          cleanupOwnAttempt();
+          return;
+        }
+        this.callState.pc = ownPeer;
+        this.callState.iceState = ownPeer.iceConnectionState;
+        this.callState.pcState = ownPeer.connectionState;
+        this.callState.dtlsState = "new";
+
+        const scheduleDisconnectTeardown = () => {
+          if (this.callState.disconnectGraceTimer) return;
+          this.callState.disconnectGraceTimer = setTimeout(() => {
+            this.callState.disconnectGraceTimer = null;
+            if (myGen !== this.callState.gen || this.callState.pc !== ownPeer || this.callState.ending) return;
+            this.stopCallMedia();
+            this.endTestCall(false, "ICE remained disconnected; call ended.");
+          }, 12000);
+        };
+
+        const syncPeerPhase = () => {
+          if (myGen !== this.callState.gen || this.callState.pc !== ownPeer) return;
+          const ice = ownPeer.iceConnectionState;
+          const pcSt = ownPeer.connectionState;
+          this.callState.iceState = ice;
+          this.callState.pcState = pcSt;
+          if (pcSt === "failed" || ice === "failed") {
+            clearTimeout(this.callState.disconnectGraceTimer);
+            this.callState.disconnectGraceTimer = null;
+            this.stopCallMedia();
+            this.endTestCall(false, "WebRTC connection failed (ICE/DTLS); call ended.");
+            return;
+          }
+          const isConnected = typeof pcSt === "string"
+            ? pcSt === "connected"
+            : (ice === "connected" || ice === "completed");
+          if (isConnected) {
+            clearTimeout(this.callState.disconnectGraceTimer);
+            this.callState.disconnectGraceTimer = null;
+            this.callState.phase = "live";
+          } else if (ice === "disconnected" || pcSt === "disconnected") {
+            this.callState.phase = "disconnected";
+            scheduleDisconnectTeardown();
+          }
+        };
+
+        ownPeer.oniceconnectionstatechange = syncPeerPhase;
+        ownPeer.onconnectionstatechange = syncPeerPhase;
+
+        ownPeer.ontrack = (ev) => {
+          if (myGen !== this.callState.gen || this.callState.pc !== ownPeer) return;
+          const tracks = ev.streams?.[0]?.getAudioTracks() || [ev.track];
+          for (const tr of tracks) {
+            if (!remoteStream.getTracks().includes(tr)) {
+              remoteStream.addTrack(tr);
+            }
+          }
+          if (audioEl) {
+            audioEl.play().catch(() => {
+              if (myGen === this.callState.gen) this.callState.needsAudioTap = true;
+            });
+          }
+        };
+
+        for (const tr of ownStream.getAudioTracks()) {
+          ownPeer.addTrack(tr, ownStream);
+        }
+        preferOpusOnPeer(ownPeer);
+
+        const offer = await ownPeer.createOffer();
+        await ownPeer.setLocalDescription(offer);
+        if (myGen !== this.callState.gen) {
+          cleanupOwnAttempt();
+          return;
+        }
+
+        const res = await this.api("/api/test-call", {
+          method: "POST",
+          body: JSON.stringify({
+            account_id: accId,
+            client_call_key: clientCallKey,
+            offer_sdp: ownPeer.localDescription.sdp,
+            isolated_session: isolated,
+            transport_mode: "udp+tcp",
+          }),
+        });
+        admittedCallId = res?.call_id || null;
+        if (myGen !== this.callState.gen) {
+          sendBeaconEnd(admittedCallId);
+          cleanupOwnAttempt();
+          return;
+        }
+
+        this.callState.callId = admittedCallId;
+        this.callState.museSessionId = res.muse_session_id || null;
+        this.callState.opusPt = res.opus_pt;
+        this.callState.opusPtMatchesCosmos = res.opus_pt_matches_cosmos !== false;
+        if (res.active_voice?.voice_name) {
+          this.callState.activeVoiceName = res.active_voice.voice_name;
+        }
+        if (res.woke_vm && res.wake_ms != null) {
+          this.callState.lastWakeMs = res.wake_ms;
+        }
+
+        await ownPeer.setRemoteDescription({ type: "answer", sdp: res.answer_sdp });
+        if (myGen !== this.callState.gen) {
+          sendBeaconEnd(admittedCallId);
+          cleanupOwnAttempt();
+          return;
+        }
+
+        this.callState.phase = "connecting";
+        this.callState.startedAtMs = Date.now();
+        this.updateCallDeadlines(res.expires_at, res.max_ends_at, res.server_now);
+        this.callState.clockTimer = setInterval(() => {
+          if (myGen !== this.callState.gen || this.callState.pc !== ownPeer) return;
+          const nowMs = Date.now();
+          this.callState.elapsedSec = Math.max(0, Math.floor((nowMs - this.callState.startedAtMs) / 1000));
+          const hardLimitMs = Math.min(
+            this.callState.leaseDeadlineMs || Infinity,
+            this.callState.maxDeadlineMs || Infinity
+          );
+          if (Number.isFinite(hardLimitMs) && nowMs >= hardLimitMs && !this.callState.ending) {
+            this.stopCallMedia();
+            this.endTestCall(false, "Call lease or max duration expired; microphone stopped.");
+          }
+        }, 500);
+        this.startCallStatsLoop(myGen, ownPeer);
+        this.startCallHeartbeatLoop(myGen, res.call_id, res.heartbeat_interval_sec);
+      } catch (err) {
+        cleanupOwnAttempt();
+        if (myGen !== this.callState.gen) {
+          sendBeaconEnd(admittedCallId);
+          return;
+        }
+        this.stopCallMedia();
+        if (admittedCallId) {
+          this.callState.callId = admittedCallId;
+          await this.endTestCall(false, err.message || "Failed to apply WebRTC answer; call ended.");
+          return;
+        }
+        this.callState.phase = "error";
+        this.callState.errorMsg = err.message || "Could not start call";
+        this.callState.callId = null;
+        await this.reconcileCallAfterStartFailure(myGen, accId, clientCallKey, err);
+      }
+    },
+
+    toggleCallMute() {
+      if (!this.callState.localStream) return;
+      this.callState.muted = !this.callState.muted;
+      for (const tr of this.callState.localStream.getAudioTracks()) {
+        tr.enabled = !this.callState.muted;
+      }
+    },
+
+    async enableCallAudio() {
+      const audioEl = this.$refs.callRemoteAudio;
+      if (!audioEl) return;
+      try {
+        await audioEl.play();
+        this.callState.needsAudioTap = false;
+      } catch (err) {
+        this.callState.errorMsg = `Audio playback failed: ${err.message}`;
+      }
+    },
+
+    async endTestCall(forceDismissUnknown = false, reasonMsg = "") {
+      if (this.callState.ending && !forceDismissUnknown) return;
+      const cid = this.callState.callId;
+      const accId = this.callState.accountId;
+      this.callState.gen++;
+      this.stopCallMedia();
+      if (!cid) {
+        this.resetCallState(reasonMsg ? accId : "", Boolean(reasonMsg));
+        if (reasonMsg) {
+          this.callState.phase = "error";
+          this.callState.errorMsg = reasonMsg;
+        }
+        return;
+      }
+      const myGen = this.callState.gen;
+      this.callState.ending = true;
+      this.callState.phase = "ending";
+      this.callState.errorMsg = "";
+      this.callState.pendingCleanupMsg = this.callState.isolatedSession
+        ? "Ending call & deleting side chat…"
+        : "Ending call…";
+      try {
+        const query = forceDismissUnknown ? "?force_dismiss_unknown=true" : "";
+        const res = await this.api(`/api/test-call/${encodeURIComponent(cid)}/end${query}`, {
+          method: "POST",
+        });
+        if (myGen !== this.callState.gen) return;
+        if (res.deleted) {
+          if (reasonMsg) {
+            this.resetCallState(accId, true);
+            this.callState.phase = "error";
+            this.callState.errorMsg = reasonMsg;
+          } else {
+            this.resetCallState("", false);
+            this.toast(
+              forceDismissUnknown
+                ? "Local test call record dismissed."
+                : "Test call ended and cleaned up."
+            );
+          }
+        } else {
+          this.resetCallState(accId, true);
+          this.callState.callId = cid;
+          this.callState.phase = "cleanup_pending";
+          this.callState.cleanupDeferred = true;
+          this.callState.cleanupDeferredState = res.state || "";
+          if (reasonMsg) {
+            this.callState.errorMsg = reasonMsg;
+          }
+          this.callState.pendingCleanupMsg =
+            res.state === "start_unknown"
+              ? "Call setup status unknown; cleanup cannot be confirmed."
+              : "Cleanup pending; background scheduler will retry.";
+        }
+      } catch (err) {
+        if (myGen !== this.callState.gen) return;
+        this.callState.ending = false;
+        if (err.status === 404) {
+          if (reasonMsg) {
+            this.resetCallState(accId, true);
+            this.callState.phase = "error";
+            this.callState.errorMsg = reasonMsg;
+          } else {
+            this.resetCallState("", false);
+          }
+          return;
+        }
+        this.callState.callId = cid;
+        this.callState.phase = "cleanup_pending";
+        this.callState.cleanupDeferred = true;
+        this.callState.errorMsg = reasonMsg
+          ? `${reasonMsg} (Hang up failed: ${err.message})`
+          : `Hang up failed: ${err.message}`;
+      }
+    },
+
+    cleanupTestCallOnUnload() {
+      const cid = this.callState.callId;
+      this.resetCallState("", false);
+      if (!cid) return;
+      try {
+        fetch(`/api/test-call/${encodeURIComponent(cid)}/end`, {
+          method: "POST",
           keepalive: true,
           credentials: "same-origin",
         }).catch(() => {});
