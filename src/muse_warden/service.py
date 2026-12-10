@@ -78,6 +78,7 @@ from .muse_client import (
     TransientGatewayError,
     VmSleepingError,
     VoiceCallCancelledError,
+    VoiceJoinRejectedError,
     classify_media_kind,
     detect_public_media_kind,
     normalize_reaction_emojis,
@@ -89,6 +90,7 @@ from .sse import EventBroker
 from .voice_protocol import VoiceProtocolError, parse_offer_sdp
 
 logger = logging.getLogger("muse_warden.service")
+voice_logger = logging.getLogger("muse_warden.voice")
 TOKEN_CACHE_TTL_SEC = 15 * 60
 
 
@@ -214,6 +216,7 @@ class MuseAccountService:
         self._active_voice_tasks: set[asyncio.Task[Any]] = set()
         self._voice_call_locks: dict[str, asyncio.Lock] = {}
         self._voice_setup_cancels: dict[str, threading.Event] = {}
+        self._account_last_wake_mono: dict[str, float] = {}
         self._wake_all_task: asyncio.Task[None] | None = None
         self._wake_all_cancel = asyncio.Event()
         self._wake_all_state = WakeAllStatusPublic(
@@ -752,6 +755,19 @@ class MuseAccountService:
             pass
         return None
 
+    def _token_cache_diag(self, row: dict[str, Any]) -> tuple[bool, float | None]:
+        cached = self._load_cached_tokens(row)
+        if not cached:
+            return False, None
+        age = round(max(0.0, time.time() - float(cached.get("fetched_at", 0))), 1)
+        return True, age
+
+    def _since_last_wake_str(self, account_id: str) -> str:
+        ts = self._account_last_wake_mono.get(account_id)
+        if ts is None:
+            return "none"
+        return f"{max(0.0, time.monotonic() - ts):.1f}s"
+
     async def _resolve_tokens(
         self,
         row: dict[str, Any],
@@ -867,6 +883,7 @@ class MuseAccountService:
                 await self._run_io(
                     self.client.wake_vm, cookies, access_token, vm_id, retry_count
                 )
+            self._account_last_wake_mono[account_id] = time.monotonic()
             return access_token
         except BearerRejectedError as exc:
             if not used_cached_access_token:
@@ -902,6 +919,7 @@ class MuseAccountService:
                 raise TransientGatewayError(
                     f"wake_vm rejected refreshed Bearer token: {retry_exc}"
                 ) from retry_exc
+            self._account_last_wake_mono[account_id] = time.monotonic()
             return fresh_token
 
     def _commit_probe_update(
@@ -1801,8 +1819,9 @@ class MuseAccountService:
                 raise GatewayTimeoutError("Test chat operation budget exhausted")
             return min(cap, rem)
 
+        current_row = row
         access_token, hatch_token, resolved_vm, used_cached = await self._resolve_tokens(
-            row,
+            current_row,
             cookies,
             force_refresh=False,
             need_hatch=True,
@@ -1810,23 +1829,26 @@ class MuseAccountService:
             timeout=_budget(10.0),
         )
         assert resolved_vm is not None and hatch_token is not None
+        current_row = self.db.get_account(account_id) or current_row
 
         try:
-            res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
-            return res, False, None
-        except GatewayUpgradeAuthError:
-            self.db.update_account(account_id, {"cached_tokens_enc": None})
-            access_token, hatch_token, _, used_cached = await self._resolve_tokens(
-                row,
-                cookies,
-                force_refresh=True,
-                need_hatch=True,
-                target_vm_id=vm_id,
-                timeout=_budget(10.0),
-            )
-            assert hatch_token is not None
-            res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
-            return res, False, None
+            try:
+                res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+                return res, False, None
+            except GatewayUpgradeAuthError:
+                self.db.update_account(account_id, {"cached_tokens_enc": None})
+                access_token, hatch_token, _, used_cached = await self._resolve_tokens(
+                    current_row,
+                    cookies,
+                    force_refresh=True,
+                    need_hatch=True,
+                    target_vm_id=vm_id,
+                    timeout=_budget(10.0),
+                )
+                assert hatch_token is not None
+                current_row = self.db.get_account(account_id) or current_row
+                res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
+                return res, False, None
         except (VmSleepingError, GatewayWakeNeededError):
             if not allow_wake:
                 raise
@@ -1846,6 +1868,7 @@ class MuseAccountService:
             retry_count=0,
             timeout=_budget(10.0),
         )
+        current_row = self.db.get_account(account_id) or current_row
         wake_steps = (3.0, 4.0, 6.0, 7.0)
         refreshed_in_wake = False
         for wake_round, step in enumerate(wake_steps):
@@ -1853,8 +1876,9 @@ class MuseAccountService:
             if rem_wake <= 0.2:
                 break
             await asyncio.sleep(min(step, rem_wake))
+            current_row = self.db.get_account(account_id) or current_row
             access_token, hatch_token, _, _ = await self._resolve_tokens(
-                row,
+                current_row,
                 cookies,
                 force_refresh=False,
                 need_hatch=True,
@@ -1862,6 +1886,7 @@ class MuseAccountService:
                 timeout=_budget(10.0),
             )
             assert hatch_token is not None
+            current_row = self.db.get_account(account_id) or current_row
             try:
                 res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
                 wake_ms = int((time.monotonic() - wake_start) * 1000)
@@ -1872,7 +1897,7 @@ class MuseAccountService:
                 refreshed_in_wake = True
                 self.db.update_account(account_id, {"cached_tokens_enc": None})
                 access_token, hatch_token, _, _ = await self._resolve_tokens(
-                    row,
+                    current_row,
                     cookies,
                     force_refresh=True,
                     need_hatch=True,
@@ -1880,6 +1905,7 @@ class MuseAccountService:
                     timeout=_budget(10.0),
                 )
                 assert hatch_token is not None
+                current_row = self.db.get_account(account_id) or current_row
                 try:
                     res = await op_fn(access_token, hatch_token, _budget(op_cap_sec))
                     wake_ms = int((time.monotonic() - wake_start) * 1000)
@@ -3265,6 +3291,7 @@ class MuseAccountService:
                         f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
                     )
                 cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                tok_cached, tok_age = self._token_cache_diag(acc)
                 deadline = time.monotonic() + 25.0
                 try:
                     res, woke_vm, wake_ms = await self._execute_with_bounded_wake(
@@ -3292,6 +3319,18 @@ class MuseAccountService:
                     await self.limiter.on_rate_limit(rl_exc.retry_after_sec)
                     raise
                 ep = res.get("endpoint") or {}
+                voice_logger.info(
+                    "voice_capabilities account=%s vm=%s wss_route=%s cosmos_enabled=%s woke_vm=%s wake_ms=%s since_last_wake=%s token_cached=%s token_age_sec=%s",
+                    account_id,
+                    vm_id,
+                    res.get("wss_route") or "unknown",
+                    bool(res.get("cosmos_enabled")),
+                    woke_vm,
+                    wake_ms,
+                    self._since_last_wake_str(account_id),
+                    tok_cached,
+                    tok_age,
+                )
                 return TestCallCapabilitiesResponse(
                     account_id=account_id,
                     vm_id=vm_id,
@@ -3371,6 +3410,8 @@ class MuseAccountService:
         res: dict[str, Any] | None = None
         woke_vm = False
         wake_ms: int | None = None
+        tok_cached = False
+        tok_age: float | None = None
         try:
             async with self._voice_call_lock(call_id):
                 try:
@@ -3400,6 +3441,7 @@ class MuseAccountService:
                                     f"Account `{account_id}` is no longer ALIVE ({acc['status']})."
                                 )
                             cookies = self.secret_box.decrypt_str(acc["cookies_enc"])
+                            tok_cached, tok_age = self._token_cache_diag(acc)
                             deadline = time.monotonic() + 35.0
                             res, woke_vm, wake_ms = await self._execute_with_bounded_wake(
                                 account_id=account_id,
@@ -3454,8 +3496,30 @@ class MuseAccountService:
                     latest = self.db.get_test_voice_call(call_id)
                     err_t = time.time()
                     started_unknown = False
+                    join_not_admitted = isinstance(exc, VoiceJoinRejectedError) or (
+                        isinstance(exc, RateLimitError)
+                        and bool(getattr(exc, "join_not_admitted", False))
+                    )
+                    side_already_deleted = bool(getattr(exc, "side_session_deleted", False))
                     if latest:
-                        if latest["join_sent"]:
+                        if join_not_admitted:
+                            if latest.get("muse_session_id") and not side_already_deleted:
+                                err_code = (
+                                    getattr(exc, "error_code", None) or type(exc).__name__
+                                )[:40]
+                                self.db.update_test_voice_call(
+                                    call_id,
+                                    {
+                                        "state": TestCallState.DELETING_SESSION.value,
+                                        "join_sent": False,
+                                        "ended_at": err_t,
+                                        "next_cleanup_at": err_t,
+                                        "last_error_code": err_code,
+                                    },
+                                )
+                            else:
+                                self.db.delete_test_voice_call(call_id)
+                        elif latest["join_sent"]:
                             self.db.update_test_voice_call(
                                 call_id,
                                 {
@@ -3487,6 +3551,22 @@ class MuseAccountService:
                             started_unknown = True
                         else:
                             self.db.delete_test_voice_call(call_id)
+                    voice_logger.warning(
+                        "voice_call_start_err account=%s call_id=%s vm=%s wss_route=%s isolated=%s join_not_admitted=%s side_deleted=%s since_last_wake=%s token_cached=%s token_age_sec=%s err=%s status=%s code=%s",
+                        account_id,
+                        call_id,
+                        vm_id,
+                        getattr(exc, "wss_route", None) or "unknown",
+                        req.isolated_session,
+                        join_not_admitted,
+                        side_already_deleted,
+                        self._since_last_wake_str(account_id),
+                        tok_cached,
+                        tok_age,
+                        type(exc).__name__,
+                        getattr(exc, "status", None),
+                        getattr(exc, "error_code", None),
+                    )
                     if isinstance(exc, CookieExpiredError):
                         self._nudge_account_on_confirmed_cookie_expiry(account_id)
                     elif isinstance(exc, RateLimitError):
@@ -3563,6 +3643,19 @@ class MuseAccountService:
 
         ep = res.get("endpoint") or {}
         reply_meta = res.get("reply_meta") or {}
+        voice_logger.info(
+            "voice_call_start_ok account=%s call_id=%s vm=%s wss_route=%s isolated=%s woke_vm=%s wake_ms=%s since_last_wake=%s token_cached=%s token_age_sec=%s",
+            account_id,
+            call_id,
+            vm_id,
+            res.get("wss_route") or "unknown",
+            req.isolated_session,
+            woke_vm,
+            wake_ms,
+            self._since_last_wake_str(account_id),
+            tok_cached,
+            tok_age,
+        )
         return TestCallStartResponse(
             call_id=call_id,
             account_id=account_id,

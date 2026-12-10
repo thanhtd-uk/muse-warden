@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import email.utils
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -40,6 +41,8 @@ from .voice_protocol import (
     parse_join_reply,
 )
 
+voice_logger = logging.getLogger("muse_warden.voice")
+
 
 class MuseClientError(RuntimeError):
     """Base error for Muse protocol interactions."""
@@ -56,9 +59,20 @@ class BearerRejectedError(MuseClientError):
 class RateLimitError(MuseClientError):
     """HTTP 429 rate limit with optional Retry-After seconds."""
 
-    def __init__(self, message: str, retry_after_sec: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after_sec: float | None = None,
+        *,
+        join_not_admitted: bool = False,
+        side_session_deleted: bool = False,
+        wss_route: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after_sec = retry_after_sec
+        self.join_not_admitted = join_not_admitted
+        self.side_session_deleted = side_session_deleted
+        self.wss_route = wss_route
 
 
 class VmSleepingError(MuseClientError):
@@ -107,6 +121,25 @@ class SendDeliveryUnknownError(MuseClientError):
 
 class VoiceCallCancelledError(MuseClientError):
     """Test call was cancelled before upstream voice.calls.join was dispatched."""
+
+
+class VoiceJoinRejectedError(VoiceProtocolError):
+    """Upstream voice.calls.join explicitly rejected the call (HTTP 4xx before admission)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int,
+        error_code: str | None = None,
+        side_session_deleted: bool = False,
+        wss_route: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.error_code = error_code
+        self.side_session_deleted = side_session_deleted
+        self.wss_route = wss_route
 
 
 def parse_retry_after(header_value: str | None) -> float | None:
@@ -387,6 +420,7 @@ class MuseClient:
         gateway_timeout_sec: float = 20.0,
         proxy_url: str = "",
         proxy_wss_mode: str = "hybrid",
+        voice_proxy_wss_mode: str = "always",
     ) -> None:
         self.http_timeout_sec = http_timeout_sec
         self.gateway_timeout_sec = gateway_timeout_sec
@@ -395,6 +429,38 @@ class MuseClient:
         if mode not in ("always", "hybrid", "direct"):
             raise ValueError(f"Unsupported proxy_wss_mode: {proxy_wss_mode!r}")
         self.proxy_wss_mode = mode
+        vmode = (voice_proxy_wss_mode or "always").strip().lower()
+        if vmode not in ("always", "hybrid", "direct", "inherit"):
+            raise ValueError(f"Unsupported voice_proxy_wss_mode: {voice_proxy_wss_mode!r}")
+        self.voice_proxy_wss_mode = vmode
+
+    def _effective_wss_mode(self, *, voice: bool = False) -> str:
+        if voice:
+            return self.proxy_wss_mode if self.voice_proxy_wss_mode == "inherit" else self.voice_proxy_wss_mode
+        return self.proxy_wss_mode
+
+    @staticmethod
+    def _extract_gateway_error_code(payload: Any) -> str | None:
+        raw = payload
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", "replace")
+        parsed: Any = raw if isinstance(raw, dict) else None
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "").strip()
+                if code:
+                    return code[:40]
+            elif isinstance(err, str):
+                code = err.strip()
+                if code:
+                    return code[:40]
+        return None
 
     def _session_kwargs(self) -> dict[str, Any]:
         kw: dict[str, Any] = {"impersonate": "chrome"}
@@ -596,26 +662,85 @@ class MuseClient:
         hatch_token: str,
         *,
         timeout: float | None = None,
+        voice: bool = False,
+        op: str = "gateway",
+        trace_meta: dict[str, Any] | None = None,
     ) -> Gateway:
-        if not self.proxy_url or self.proxy_wss_mode == "direct":
-            return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
-            )
-        if self.proxy_wss_mode == "always":
-            return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
-            )
-        # hybrid: try direct first (fast/0 proxy bandwidth); fall back to proxy on 401/403 upgrade rejection
+        effective_mode = self._effective_wss_mode(voice=voice)
+        t0 = time.monotonic()
+        route = "direct"
+        fallback = False
         try:
-            return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
+            if not self.proxy_url or effective_mode == "direct":
+                route = "direct"
+                gw = self._open_gateway_once(
+                    cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
+                )
+            elif effective_mode == "always":
+                route = "proxy"
+                gw = self._open_gateway_once(
+                    cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
+                )
+            else:
+                # hybrid: try direct first (fast/0 proxy bandwidth); fall back to proxy on 401/403 upgrade rejection
+                try:
+                    route = "direct"
+                    gw = self._open_gateway_once(
+                        cookies, vm_id, access_token, hatch_token, use_proxy=False, timeout=timeout
+                    )
+                except GatewayUpgradeAuthError:
+                    if not self.proxy_url:
+                        raise
+                    route = "proxy_fallback"
+                    fallback = True
+                    gw = self._open_gateway_once(
+                        cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
+                    )
+        except Exception as exc:
+            connect_ms = int((time.monotonic() - t0) * 1000)
+            if trace_meta is not None:
+                trace_meta.update(
+                    {
+                        "wss_mode": effective_mode,
+                        "wss_route": route,
+                        "hybrid_fallback": fallback,
+                        "connect_ms": connect_ms,
+                    }
+                )
+            if voice:
+                voice_logger.warning(
+                    "voice_gw_connect_err op=%s vm=%s mode=%s route=%s fallback=%s connect_ms=%d err=%s",
+                    op,
+                    vm_id,
+                    effective_mode,
+                    route,
+                    fallback,
+                    connect_ms,
+                    type(exc).__name__,
+                )
+            raise
+
+        connect_ms = int((time.monotonic() - t0) * 1000)
+        if trace_meta is not None:
+            trace_meta.update(
+                {
+                    "wss_mode": effective_mode,
+                    "wss_route": route,
+                    "hybrid_fallback": fallback,
+                    "connect_ms": connect_ms,
+                }
             )
-        except GatewayUpgradeAuthError:
-            if not self.proxy_url:
-                raise
-            return self._open_gateway_once(
-                cookies, vm_id, access_token, hatch_token, use_proxy=True, timeout=timeout
+        if voice:
+            voice_logger.info(
+                "voice_gw_connect op=%s vm=%s mode=%s route=%s fallback=%s connect_ms=%d",
+                op,
+                vm_id,
+                effective_mode,
+                route,
+                fallback,
+                connect_ms,
             )
+        return gw
 
     def probe_gateway(
         self,
@@ -1760,8 +1885,16 @@ class MuseClient:
         """Inspect Cosmos voice readiness + active voice preset (read-only; no call placed)."""
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
         deadline = time.monotonic() + rpc_timeout
+        trace: dict[str, Any] = {}
         gw = self._connect_gateway(
-            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            timeout=rpc_timeout,
+            voice=True,
+            op="voice.capabilities",
+            trace_meta=trace,
         )
         try:
             try:
@@ -1806,6 +1939,7 @@ class MuseClient:
                 "cosmos_enabled": cosmos_enabled,
                 "endpoint": endpoint_summary,
                 "active_voice": active_voice,
+                "wss_route": trace.get("wss_route"),
             }
         finally:
             gw.close()
@@ -1830,8 +1964,16 @@ class MuseClient:
         """Open a dedicated voice Gateway, optionally start side chat, JOIN Cosmos, and keep GW open."""
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(2.0, float(timeout))
         deadline = time.monotonic() + rpc_timeout
+        trace: dict[str, Any] = {}
         gw = self._connect_gateway(
-            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            timeout=rpc_timeout,
+            voice=True,
+            op="voice.join",
+            trace_meta=trace,
         )
         keep_open = False
         muse_session_id: str | None = None
@@ -1944,6 +2086,7 @@ class MuseClient:
             if on_before_join is not None and not on_before_join():
                 raise VoiceCallCancelledError("Test call cancelled before voice.calls.join")
 
+            join_t0 = time.monotonic()
             try:
                 answer_raw = gw.call_json(
                     "voice.calls.join",
@@ -1951,13 +2094,62 @@ class MuseClient:
                     timeout=rem_join,
                 )
             except GatewayError as exc:
-                if exc.status == 429:
-                    raise RateLimitError("voice.calls.join rate limited") from exc
+                join_ms = int((time.monotonic() - join_t0) * 1000)
                 if 400 <= exc.status < 500:
-                    raise VoiceProtocolError(f"voice.calls.join rejected: {sanitize_error(str(exc))}") from exc
+                    err_code = self._extract_gateway_error_code(exc.payload)
+                    side_deleted = False
+                    if muse_session_id:
+                        try:
+                            rem_del = max(2.0, min(6.0, deadline - time.monotonic()))
+                            side_deleted = bool(
+                                self.delete_voice_session_on_gw_sync(
+                                    gw, muse_session_id, timeout=rem_del
+                                )
+                            )
+                        except Exception:
+                            side_deleted = False
+                    voice_logger.warning(
+                        "voice_join_rejected vm=%s wss_route=%s isolated=%s endpoint_host=%s vip_type=%s status=%d error_code=%s side_deleted=%s join_ms=%d",
+                        vm_id,
+                        trace.get("wss_route"),
+                        isolated_session,
+                        endpoint.get("host"),
+                        endpoint.get("vip_type"),
+                        exc.status,
+                        err_code or "none",
+                        side_deleted,
+                        join_ms,
+                    )
+                    if exc.status == 429:
+                        raise RateLimitError(
+                            "voice.calls.join rate limited",
+                            join_not_admitted=True,
+                            side_session_deleted=side_deleted,
+                            wss_route=trace.get("wss_route"),
+                        ) from exc
+                    raise VoiceJoinRejectedError(
+                        f"voice.calls.join rejected: {sanitize_error(str(exc))}",
+                        status=exc.status,
+                        error_code=err_code,
+                        side_session_deleted=side_deleted,
+                        wss_route=trace.get("wss_route"),
+                    ) from exc
                 raise TransientGatewayError(sanitize_error(str(exc))) from exc
             except TimeoutError as exc:
                 raise GatewayTimeoutError(f"voice.calls.join timeout: {exc}") from exc
+
+            join_ms = int((time.monotonic() - join_t0) * 1000)
+            voice_logger.info(
+                "voice_join_ok vm=%s wss_route=%s isolated=%s endpoint_host=%s vip_type=%s has_ip4=%s has_ip6=%s join_ms=%d",
+                vm_id,
+                trace.get("wss_route"),
+                isolated_session,
+                endpoint.get("host"),
+                endpoint.get("vip_type"),
+                bool(endpoint.get("ip4")),
+                bool(endpoint.get("ip6")),
+                join_ms,
+            )
 
             started_at = time.time()
             raw_reply_b64 = (
@@ -1982,6 +2174,7 @@ class MuseClient:
                 "endpoint": endpoint,
                 "active_voice": active_voice,
                 "started_at": started_at,
+                "wss_route": trace.get("wss_route"),
                 "reply_meta": {
                     "header_status": header["status"],
                     "server_ufrag_updated": bool(reply.get("server_ufrag")),
@@ -2060,7 +2253,13 @@ class MuseClient:
     ) -> bool:
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
         gw = self._connect_gateway(
-            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            timeout=rpc_timeout,
+            voice=True,
+            op="voice.end_call",
         )
         try:
             return self.end_voice_call_on_gw_sync(
@@ -2114,7 +2313,13 @@ class MuseClient:
         rpc_timeout = self.gateway_timeout_sec if timeout is None else max(1.0, float(timeout))
         deadline = time.monotonic() + rpc_timeout
         gw = self._connect_gateway(
-            cookies, vm_id, access_token, hatch_token, timeout=rpc_timeout
+            cookies,
+            vm_id,
+            access_token,
+            hatch_token,
+            timeout=rpc_timeout,
+            voice=True,
+            op="voice.delete_session",
         )
         try:
             if self.delete_voice_session_on_gw_sync(

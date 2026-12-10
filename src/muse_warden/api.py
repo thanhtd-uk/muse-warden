@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ from .muse_client import (
     SessionStartUnknownError,
     TransientGatewayError,
     VmSleepingError,
+    VoiceJoinRejectedError,
 )
 from .scheduler import ProbeScheduler
 from .service import (
@@ -73,6 +75,7 @@ from .sse import EventBroker
 from .voice_protocol import VoiceProtocolError
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger("muse_warden.api")
 
 
 def _chat_conflict(exc: ValueError) -> HTTPException:
@@ -99,6 +102,13 @@ def create_app(
         gateway_timeout_sec=cfg.warden_gateway_timeout_sec,
         proxy_url=cfg.warden_proxy_url,
         proxy_wss_mode=cfg.warden_proxy_wss_mode,
+        voice_proxy_wss_mode=cfg.warden_voice_proxy_wss_mode,
+    )
+    logger.info(
+        "proxy_routing_config proxy_configured=%s proxy_wss_mode=%s voice_proxy_wss_mode=%s",
+        bool(cfg.warden_proxy_url.strip()),
+        cfg.warden_proxy_wss_mode,
+        cfg.warden_voice_proxy_wss_mode,
     )
     alerts = AlertNotifier(
         webhook_url=cfg.warden_alert_webhook_url,
@@ -475,6 +485,16 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         try:
             return await service.start_test_call(payload)
+        except VoiceJoinRejectedError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "detail": str(exc),
+                    "upstream_status": exc.status,
+                    "error_code": exc.error_code or f"VOICE_JOIN_{exc.status}",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
         except VoiceProtocolError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AccountNotFoundError as exc:

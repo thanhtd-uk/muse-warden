@@ -86,8 +86,9 @@ If `muse.ai/api/session` returns `unavailable` (`retryable`) or `/api/hatch/toke
 COMPOSE_FILE=docker-compose.yml:docker-compose.warp.yml
 WARDEN_PROXY_URL=socks5h://warp:1080
 WARDEN_PROXY_WSS_MODE=hybrid
+WARDEN_VOICE_PROXY_WSS_MODE=always
 ```
-In `hybrid` mode, newly minted `hatch_token`s activate cleanly through WARP (~565ms once per 15 minutes), while subsequent Noise-XX WebSocket probes run directly from the VPS at ~144ms latency.
+In `hybrid` mode, newly minted `hatch_token`s activate cleanly through WARP (~565ms once per 15 minutes), while subsequent Noise-XX WebSocket probes run directly from the VPS at ~144ms latency. Meanwhile, `WARDEN_VOICE_PROXY_WSS_MODE=always` (the default when `WARDEN_PROXY_URL` is configured) pins Voice Test Call WSS signaling to the proxy (only a few KB of control traffic) without affecting WebRTC audio latency (browser RTP still goes directly to Cosmos EdgeRay `:3478`).
 
 ---
 

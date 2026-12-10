@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     warden_proxy_wss_mode: Literal["always", "hybrid", "direct"] = Field(
         default="hybrid", alias="WARDEN_PROXY_WSS_MODE"
     )
+    warden_voice_proxy_wss_mode: Literal["always", "hybrid", "direct", "inherit"] = Field(
+        default="always", alias="WARDEN_VOICE_PROXY_WSS_MODE"
+    )
 
     # Concurrency & Scheduling (tuned for Oracle ARM 2 OCPU / 6GB RAM)
     warden_default_interval_sec: int = Field(

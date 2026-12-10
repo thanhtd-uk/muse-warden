@@ -1718,6 +1718,7 @@ document.addEventListener("alpine:init", () => {
     async reconcileCallAfterStartFailure(myGen, accId, clientCallKey, err) {
       if (myGen !== this.callState.gen) return;
       let found = null;
+      let ownedByThisAttempt = false;
       if (err && err.callId && err.callState) {
         found = {
           call_id: err.callId,
@@ -1730,12 +1731,15 @@ document.addEventListener("alpine:init", () => {
           found = await this.api(
             `/api/test-call/accounts/${encodeURIComponent(accId)}/lookup?client_call_key=${encodeURIComponent(clientCallKey)}`
           );
+          if (found && found.call_id) {
+            ownedByThisAttempt = true;
+          }
         } catch (_) {
           found = null;
         }
       }
       if (myGen !== this.callState.gen || !found) return;
-      if (found.state === "active" || found.state === "starting") {
+      if (ownedByThisAttempt && (found.state === "active" || found.state === "starting")) {
         this.callState.callId = found.call_id;
         this.callState.museSessionId = found.muse_session_id || null;
         await this.endTestCall(false, "Call started on server after network timeout; ended automatically.");

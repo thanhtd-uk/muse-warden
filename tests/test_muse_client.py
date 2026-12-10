@@ -12,6 +12,8 @@ from muse_warden.muse_client import (
     RateLimitError,
     TransientGatewayError,
     VmSleepingError,
+    VoiceJoinRejectedError,
+    VoiceProtocolError,
 )
 
 
@@ -329,3 +331,224 @@ def test_open_gateway_maps_gateway_error_502_and_401_hybrid_fallback(monkeypatch
         MuseClient(gateway_timeout_sec=7.5).probe_gateway("hatch_sess=x", "vm-1", "at", "ht")
     assert wake_called == []
     assert observed_timeout and 6.0 <= observed_timeout[0] <= 7.5
+
+
+def test_voice_proxy_wss_mode_isolates_voice_from_hybrid_probes(monkeypatch):
+    from muse_warden.voice_protocol import parse_offer_sdp
+
+    calls = []
+
+    class FakeVoiceGw:
+        def __init__(self, *, vm_id, hatch_token, proxy_url=None, timeout=20.0):
+            calls.append(("proxied" if proxy_url else "direct", proxy_url))
+
+        def call_json(self, method, **_kw):
+            if method == "voice.calls.media_endpoint":
+                return {
+                    "host": "meta-ai-realtime.facebook.com",
+                    "port": 3478,
+                    "vip_type": "META_AI",
+                    "ip4_address": "57.145.11.131",
+                    "enable_media_to_cosmos": True,
+                }
+            if method == "voice.active_voice":
+                return {"voice_id": "v1", "voice_name": "Tenacious Mooring", "source": "stored"}
+            if method == "voice.end_call":
+                return {"ok": True}
+            if method == "session.delete":
+                return {"ok": True}
+            return {"ok": method}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(muse_client, "Gateway", FakeVoiceGw)
+
+    # Default voice_proxy_wss_mode is always
+    client = MuseClient(proxy_url="socks5h://warp:1080", proxy_wss_mode="hybrid")
+    assert client.voice_proxy_wss_mode == "always"
+
+    # Non-voice probe stays direct in hybrid mode
+    client.probe_gateway("hatch_sess=x", "vm-1", "at", "ht")
+    assert calls == [("direct", None)]
+
+    # All voice GW operations go through proxy immediately
+    calls.clear()
+    cap = client.fetch_voice_capabilities_sync("hatch_sess=x", "vm-1", "at", "ht")
+    assert cap["wss_route"] == "proxy"
+    client.end_voice_call_fresh_sync(
+        "hatch_sess=x",
+        "vm-1",
+        "at",
+        "ht",
+        remote_call_id="c1",
+        client_session_id="123",
+        started_at=1000.0,
+        ended_at=1005.0,
+    )
+    client.delete_voice_session_fresh_sync("hatch_sess=x", "vm-1", "at", "ht", "side-1")
+    assert calls == [
+        ("proxied", "socks5h://warp:1080"),
+        ("proxied", "socks5h://warp:1080"),
+        ("proxied", "socks5h://warp:1080"),
+    ]
+
+    # inherit follows proxy_wss_mode (direct when hybrid succeeds)
+    calls.clear()
+    inherit_client = MuseClient(
+        proxy_url="socks5h://warp:1080",
+        proxy_wss_mode="hybrid",
+        voice_proxy_wss_mode="inherit",
+    )
+    cap_inherit = inherit_client.fetch_voice_capabilities_sync("hatch_sess=x", "vm-1", "at", "ht")
+    assert cap_inherit["wss_route"] == "direct"
+    assert calls == [("direct", None)]
+
+    # direct forces direct for voice even if proxy_url is set
+    calls.clear()
+    direct_voice = MuseClient(
+        proxy_url="socks5h://warp:1080",
+        proxy_wss_mode="always",
+        voice_proxy_wss_mode="direct",
+    )
+    cap_direct = direct_voice.fetch_voice_capabilities_sync("hatch_sess=x", "vm-1", "at", "ht")
+    assert cap_direct["wss_route"] == "direct"
+    assert calls == [("direct", None)]
+
+    # Empty proxy_url gracefully falls back to direct even with voice_proxy_wss_mode="always"
+    calls.clear()
+    no_proxy = MuseClient(proxy_url="", voice_proxy_wss_mode="always")
+    cap_noproxy = no_proxy.fetch_voice_capabilities_sync("hatch_sess=x", "vm-1", "at", "ht")
+    assert cap_noproxy["wss_route"] == "direct"
+    assert calls == [("direct", None)]
+    assert callable(parse_offer_sdp)
+
+
+def test_open_and_join_voice_call_404_deletes_side_chat_and_raises_rejected(monkeypatch):
+    from muse_warden.voice_protocol import mint_server_identity, parse_offer_sdp
+
+    ident = mint_server_identity()
+    offer_sdp = "\r\n".join(
+        [
+            "v=0",
+            "o=- 1 2 IN IP4 127.0.0.1",
+            "s=-",
+            "t=0 0",
+            "a=group:BUNDLE 0",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "c=IN IP4 0.0.0.0",
+            "a=ice-ufrag:cufrag12",
+            "a=ice-pwd:clientsecreticepassword1234",
+            f"a=fingerprint:sha-256 {ident['fingerprint']}",
+            "a=setup:actpass",
+            "a=mid:0",
+            "a=sendrecv",
+            "a=rtcp-mux",
+            "a=rtpmap:111 opus/48000/2",
+            "a=ssrc:3480338273 cname:browser",
+        ]
+    )
+    offer_info = parse_offer_sdp(offer_sdp)
+
+    rpc_log = []
+    join_behavior = {"mode": "404"}
+
+    class FakeJoinGw:
+        def __init__(self, *, vm_id, hatch_token, proxy_url=None, timeout=20.0):
+            self.proxy_url = proxy_url
+            self.closed = False
+
+        def call_json(self, method, **kw):
+            rpc_log.append((method, kw))
+            if method == "session.start":
+                return {"session_id": "side-1"}
+            if method == "session.rename":
+                return {"ok": True}
+            if method == "voice.calls.media_endpoint":
+                return {
+                    "host": "meta-ai-realtime.facebook.com",
+                    "port": 3478,
+                    "vip_type": "META_AI",
+                    "ip4_address": "57.145.11.131",
+                    "enable_media_to_cosmos": True,
+                }
+            if method == "voice.active_voice":
+                return {"voice_id": "v1", "voice_name": "Tenacious Mooring", "source": "stored"}
+            if method == "voice.calls.join":
+                if join_behavior["mode"] == "404":
+                    raise GatewayError(
+                        404,
+                        '{"ok":false,"error":{"code":"not_found","message":"Not found"}}',
+                    )
+                if join_behavior["mode"] == "429":
+                    raise GatewayError(429, '{"ok":false,"error":{"code":"rate_limited"}}')
+                if join_behavior["mode"] == "empty_200":
+                    return {}
+            if method == "session.delete":
+                return {"ok": True}
+            return {}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(muse_client, "Gateway", FakeJoinGw)
+    client = MuseClient(
+        proxy_url="socks5h://warp:1080",
+        proxy_wss_mode="hybrid",
+        voice_proxy_wss_mode="always",
+    )
+
+    # 1. JOIN 404 deletes side chat on open GW and raises VoiceJoinRejectedError
+    with pytest.raises(VoiceJoinRejectedError) as exc_404:
+        client.open_and_join_voice_call_sync(
+            "hatch_sess=x",
+            "vm-1",
+            "at",
+            "ht",
+            offer_info=offer_info,
+            remote_call_id="rc-1",
+            client_session_id="1001",
+            isolated_session=True,
+        )
+    assert exc_404.value.status == 404
+    assert exc_404.value.error_code == "not_found"
+    assert exc_404.value.side_session_deleted is True
+    assert exc_404.value.wss_route == "proxy"
+    methods = [m for m, _ in rpc_log]
+    assert "session.delete" in methods
+    assert "voice.end_call" not in methods
+
+    # 2. JOIN 429 deletes side chat and raises RateLimitError(join_not_admitted=True)
+    rpc_log.clear()
+    join_behavior["mode"] = "429"
+    with pytest.raises(RateLimitError) as exc_429:
+        client.open_and_join_voice_call_sync(
+            "hatch_sess=x",
+            "vm-1",
+            "at",
+            "ht",
+            offer_info=offer_info,
+            remote_call_id="rc-2",
+            client_session_id="1002",
+            isolated_session=True,
+        )
+    assert exc_429.value.join_not_admitted is True
+    assert exc_429.value.side_session_deleted is True
+    assert exc_429.value.wss_route == "proxy"
+    assert "session.delete" in [m for m, _ in rpc_log]
+
+    # 3. Post-200 parse failure raises plain VoiceProtocolError (NOT VoiceJoinRejectedError)
+    rpc_log.clear()
+    join_behavior["mode"] = "empty_200"
+    with pytest.raises(VoiceProtocolError) as exc_200:
+        client.open_and_join_voice_call_sync(
+            "hatch_sess=x",
+            "vm-1",
+            "at",
+            "ht",
+            offer_info=offer_info,
+            remote_call_id="rc-3",
+            client_session_id="1003",
+            isolated_session=True,
+        )
+    assert not isinstance(exc_200.value, VoiceJoinRejectedError)

@@ -15,10 +15,18 @@ from muse_warden.crypto import SecretBox, generate_master_key
 from muse_warden.db import Database
 from muse_warden.models import AccountCreate, AccountStatus
 from muse_warden.models import TestCallState as _TestCallState
-from muse_warden.muse_client import SessionStartUnknownError, TransientGatewayError, VoiceCallCancelledError
+from muse_warden.muse_client import (
+    GatewayUpgradeAuthError,
+    GatewayWakeNeededError,
+    RateLimitError,
+    SessionStartUnknownError,
+    TransientGatewayError,
+    VoiceCallCancelledError,
+    VoiceJoinRejectedError,
+)
 from muse_warden.service import MuseAccountService
 from muse_warden.sse import EventBroker
-from muse_warden.voice_protocol import mint_server_identity
+from muse_warden.voice_protocol import VoiceProtocolError, mint_server_identity
 
 
 def _sample_offer_sdp(opus_pt: int = 111) -> str:
@@ -475,12 +483,16 @@ def test_test_call_ui_smoke(tmp_path):
     with TestClient(app) as tc:
         ui = tc.get("/")
         assert ui.status_code == 200
-        assert "/static/styles.css?v=10" in ui.text
-        assert "/static/app.js?v=10" in ui.text
+        assert "/static/styles.css?v=11" in ui.text
+        assert "/static/app.js?v=11" in ui.text
         assert "Test Call" in ui.text
         assert 'x-show="callState.open"' in ui.text
         assert "openTestCall(acc)" in ui.text
         assert "x-html" not in ui.text
+
+        js_res = tc.get("/static/app.js")
+        assert js_res.status_code == 200
+        assert "ownedByThisAttempt" in js_res.text
 
 
 def test_test_call_setup_cancellation_prevents_orphan_join(tmp_path):
@@ -678,3 +690,170 @@ def test_test_call_retry_exhaustion_suspends_and_held_delete_failure_persists_st
         assert r_retry.status_code == 200
         assert r_retry.json()["deleted"] is True
         assert svc.db.get_test_voice_call(cid) is None
+
+
+def test_test_call_join_404_rejection_skips_ending_call_and_frees_account(tmp_path):
+    cfg = _make_settings(tmp_path)
+    stub = _StubVoiceClient()
+    app = create_app(cfg, client_override=stub, enable_scheduler=False)
+
+    with TestClient(app) as tc:
+        svc: MuseAccountService = app.state.service
+        _seed_alive_account(svc, "acc-404")
+
+        # Case A: side_session_deleted=True -> HTTP 502, DB cleared immediately, no ending_call, account reusable
+        stub.fail_after_before_join = True
+        stub.join_error = VoiceJoinRejectedError(
+            "voice.calls.join rejected: gateway status=404",
+            status=404,
+            error_code="not_found",
+            side_session_deleted=True,
+            wss_route="proxy",
+        )
+        r_404 = tc.post(
+            "/api/test-call",
+            json={
+                "account_id": "acc-404",
+                "client_call_key": "rej404-key-1111",
+                "offer_sdp": _sample_offer_sdp(),
+            },
+        )
+        assert r_404.status_code == 502
+        assert r_404.json()["upstream_status"] == 404
+        assert r_404.json()["error_code"] == "not_found"
+        assert svc.db.count_pending_test_voice_call_cleanups() == 0
+        assert stub.end_fresh_calls == []
+
+        # Immediate next call on the same account is NOT blocked by account_busy
+        stub.join_error = None
+        stub.fail_after_before_join = False
+        r_ok = tc.post(
+            "/api/test-call",
+            json={
+                "account_id": "acc-404",
+                "client_call_key": "rej404-key-2222",
+                "offer_sdp": _sample_offer_sdp(),
+            },
+        )
+        assert r_ok.status_code == 201
+        assert tc.post(f"/api/test-call/{r_ok.json()['call_id']}/end").status_code == 200
+
+        # Case B: side_session_deleted=False -> transitions to deleting_session (NEVER ending_call)
+        stub.fail_after_before_join = True
+        stub.join_error = VoiceJoinRejectedError(
+            "voice.calls.join rejected: gateway status=404",
+            status=404,
+            error_code="not_found",
+            side_session_deleted=False,
+            wss_route="proxy",
+        )
+        r_404_defer = tc.post(
+            "/api/test-call",
+            json={
+                "account_id": "acc-404",
+                "client_call_key": "rej404-key-3333",
+                "offer_sdp": _sample_offer_sdp(),
+            },
+        )
+        assert r_404_defer.status_code == 502
+        found = svc.db.get_test_voice_call_by_account_and_key("acc-404", "rej404-key-3333")
+        assert found is not None
+        assert found["state"] == _TestCallState.DELETING_SESSION.value
+        assert bool(found["join_sent"]) is False
+        assert stub.end_fresh_calls == []
+
+        stub.del_fresh_result = True
+        asyncio.run(svc.sweep_test_voice_calls(now=time.time() + 1.0))
+        assert svc.db.get_test_voice_call(found["call_id"]) is None
+        assert stub.end_fresh_calls == []
+        assert "side-voice-1" in stub.del_fresh_calls
+
+        # Case C: Post-200 plain VoiceProtocolError after on_before_join still falls back to ending_call
+        stub.join_error = VoiceProtocolError("voice.calls.join returned no payload_b64")
+        r_200_bad = tc.post(
+            "/api/test-call",
+            json={
+                "account_id": "acc-404",
+                "client_call_key": "rej404-key-4444",
+                "offer_sdp": _sample_offer_sdp(),
+            },
+        )
+        assert r_200_bad.status_code == 400
+        found_bad = svc.db.get_test_voice_call_by_account_and_key("acc-404", "rej404-key-4444")
+        assert found_bad is not None
+        assert found_bad["state"] == _TestCallState.ENDING_CALL.value
+        assert tc.post(f"/api/test-call/{found_bad['call_id']}/end").status_code == 200
+
+
+def test_bounded_wake_reuses_newly_minted_tokens_and_handles_auth_then_sleep(tmp_path):
+    cfg = _make_settings(tmp_path)
+
+    class _WakeCountingClient(_StubVoiceClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hatch_mints = 0
+            self.wake_calls = 0
+            self.cap_attempts = 0
+
+        def fetch_hatch_token(self, cookies, access_token, vm_id, timeout=None):
+            self.hatch_mints += 1
+            return f"ht-{self.hatch_mints}"
+
+        def wake_vm(self, cookies, access_token, vm_id, retry_count=0, timeout=None):
+            self.wake_calls += 1
+            return {"ok": True}
+
+        def fetch_voice_capabilities_sync(self, cookies, vm_id, access_token, hatch_token, timeout=None):
+            self.cap_attempts += 1
+            if self.cap_attempts in (1, 2):
+                raise GatewayWakeNeededError("Refused WebSocket upgrade: 502")
+            return super().fetch_voice_capabilities_sync(
+                cookies, vm_id, access_token, hatch_token, timeout=timeout
+            )
+
+    stub = _WakeCountingClient()
+    app = create_app(cfg, client_override=stub, enable_scheduler=False)
+    with TestClient(app) as tc:
+        svc: MuseAccountService = app.state.service
+        _seed_alive_account(svc, "acc-wake")
+        # Clear token cache so _execute_with_bounded_wake starts from an empty cache
+        svc.db.update_account("acc-wake", {"cached_tokens_enc": None})
+
+        r1 = tc.get("/api/test-call/accounts/acc-wake/capabilities")
+        assert r1.status_code == 200
+        assert r1.json()["woke_vm"] is True
+        assert stub.wake_calls == 1
+        # Must mint hatch_token ONCE across initial attempt + 2 wake rounds!
+        assert stub.hatch_mints == 1
+
+        # Auth rejection followed by sleeping upgrade on refreshed retry must enter wake loop
+        class _AuthThenSleepClient(_WakeCountingClient):
+            def fetch_voice_capabilities_sync(self, cookies, vm_id, access_token, hatch_token, timeout=None):
+                self.cap_attempts += 1
+                if self.cap_attempts == 1:
+                    raise GatewayUpgradeAuthError("401 stale hatch")
+                if self.cap_attempts == 2:
+                    raise GatewayWakeNeededError("502 sleeping after refresh")
+                return {
+                    "cosmos_enabled": True,
+                    "endpoint": {
+                        "host": "meta-ai-realtime.facebook.com",
+                        "port": 3478,
+                        "vip_type": "META_AI",
+                        "ip4": "57.145.11.131",
+                        "ip6": None,
+                        "enable_media_to_cosmos": True,
+                    },
+                    "active_voice": None,
+                    "wss_route": "proxy",
+                }
+
+        stub2 = _AuthThenSleepClient()
+        app2 = create_app(cfg, client_override=stub2, enable_scheduler=False)
+        with TestClient(app2) as tc2:
+            svc2: MuseAccountService = app2.state.service
+            _seed_alive_account(svc2, "acc-auth-sleep")
+            r2 = tc2.get("/api/test-call/accounts/acc-auth-sleep/capabilities")
+            assert r2.status_code == 200
+            assert r2.json()["woke_vm"] is True
+            assert stub2.wake_calls == 1
