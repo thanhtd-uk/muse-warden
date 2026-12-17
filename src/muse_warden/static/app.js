@@ -142,6 +142,179 @@ function chatSessionGone(err) {
   return err.status === 404 || (err.status === 409 && err.chatCode === "session_closed");
 }
 
+const _EPHEMERAL_COOKIE_NAMES = new Set([
+  "hatch_native_auth_csrf",
+  "hatch_native_auth_state",
+  "hatch_native_auth_temp",
+  "hatch_native_auth_save_login",
+  "hatch_native_auth_provider_sso",
+  "hatch_native_auth_provider_disclosure",
+  "hatch_native_auth_provider_completion",
+  "oauth_csrf_token",
+  "hatch_post_login_oauth_url",
+]);
+
+function _isMuseCookieDomain(domain) {
+  if (!domain) return true;
+  const d = String(domain).trim().toLowerCase();
+  return d === "muse.ai" || d === ".muse.ai";
+}
+
+function splitLabeledCookieLine(raw) {
+  const s = (raw || "").trim();
+  if (!s || s.startsWith("{") || s.startsWith("[") || s.startsWith("#") || /[\r\n]/.test(s)) {
+    return { label: "", body: raw || "" };
+  }
+  const pipeIdx = s.indexOf("|");
+  if (pipeIdx > 0) {
+    const left = s.slice(0, pipeIdx).trim();
+    const right = s.slice(pipeIdx + 1).trim();
+    if (left && right && !left.includes("=") && !left.includes(";")) {
+      return { label: left, body: right };
+    }
+  }
+  const tabParts = s.split("\t");
+  if (tabParts.length === 2) {
+    const left = tabParts[0].trim();
+    const right = tabParts[1].trim();
+    if (left && right && !left.includes("=") && !left.includes(";")) {
+      return { label: left, body: right };
+    }
+  }
+  return { label: "", body: raw || "" };
+}
+
+function inspectPastedCookies(raw, { detectMulti = false } = {}) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+
+  const nonCommentLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  const looksNetscape = nonCommentLines.some(
+    (l) => l.replace(/^#HttpOnly_/, "").split("\t").length >= 7
+  );
+
+  if (detectMulti && nonCommentLines.length >= 2 && !looksNetscape) {
+    let singleJson = false;
+    if (text.startsWith("{") || text.startsWith("[")) {
+      try {
+        JSON.parse(text);
+        singleJson = true;
+      } catch (_) {}
+    }
+    if (!singleJson) {
+      return {
+        kind: "multi",
+        isMulti: true,
+        lineCount: nonCommentLines.length,
+        text: `Phát hiện ${nonCommentLines.length} dòng tài khoản (Hàng đợi Extension).`,
+      };
+    }
+  }
+
+  const { label, body } = splitLabeledCookieLine(text);
+  const trimmed = body.trim();
+  const map = Object.create(null);
+
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          if (!_isMuseCookieDomain(item.domain)) continue;
+          const k = String(item.name || "").trim();
+          const v = String(item.value || "").trim();
+          if (k && v && !_EPHEMERAL_COOKIE_NAMES.has(k)) map[k] = v;
+        }
+      } else if (parsed && typeof parsed === "object") {
+        const inner =
+          parsed.cookies && typeof parsed.cookies === "object" && !Array.isArray(parsed.cookies)
+            ? parsed.cookies
+            : parsed;
+        for (const [rk, rv] of Object.entries(inner)) {
+          if (rv == null || typeof rv === "object") continue;
+          const k = String(rk).trim();
+          const v = String(rv).trim();
+          if (k && v && !_EPHEMERAL_COOKIE_NAMES.has(k)) map[k] = v;
+        }
+      }
+    } catch (_) {
+      return {
+        kind: "bad",
+        isMulti: false,
+        text: "✗ JSON cookie không hợp lệ — hãy kiểm tra lại đoạn dán.",
+      };
+    }
+  } else if (looksNetscape) {
+    for (const line of body.split(/\r?\n/)) {
+      const cleaned = line.replace(/^#HttpOnly_/, "");
+      const s = cleaned.trim();
+      if (!s || s.startsWith("#")) continue;
+      const cols = cleaned.split("\t");
+      if (cols.length >= 7 && _isMuseCookieDomain(cols[0])) {
+        const k = String(cols[5] || "").trim();
+        const v = String(cols[6] || "").trim();
+        if (k && v && !_EPHEMERAL_COOKIE_NAMES.has(k)) map[k] = v;
+      }
+    }
+  } else if (
+    !/[\s;\t]/.test(trimmed) &&
+    !trimmed.toLowerCase().startsWith("hatch_sess=") &&
+    trimmed.includes(".v1") &&
+    trimmed.length >= 20
+  ) {
+    map.hatch_sess = trimmed;
+  } else {
+    const stripped = trimmed.replace(/^cookie:\s*/i, "");
+    for (const part of stripped.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k && v && !_EPHEMERAL_COOKIE_NAMES.has(k)) map[k] = v;
+    }
+  }
+
+  const count = Object.keys(map).length;
+  const hasSess = Boolean(map.hatch_sess);
+  const hasOneTap = Boolean(map["__Host-hatch_one_tap"]);
+  if (!hasSess) {
+    return {
+      kind: "bad",
+      isMulti: false,
+      label,
+      cookiePart: body,
+      count,
+      hasOneTap: false,
+      text: "✗ Chưa tìm thấy cookie hatch_sess hợp lệ của muse.ai.",
+    };
+  }
+  const labelHint = label ? ` · tên: ${label}` : "";
+  if (hasOneTap) {
+    return {
+      kind: "ok",
+      isMulti: false,
+      label,
+      cookiePart: body,
+      count,
+      hasOneTap: true,
+      text: `✓ Đủ bộ One-Tap (${count} cookies · có __Host-hatch_one_tap 90 ngày${labelHint}) — tự gia hạn ngầm liên tục.`,
+    };
+  }
+  return {
+    kind: "warn",
+    isMulti: false,
+    label,
+    cookiePart: body,
+    count,
+    hasOneTap: false,
+    text: `⚠ Chỉ có phiên ngắn hạn (${count} cookie, thiếu __Host-hatch_one_tap${labelHint}) — acc sẽ chỉ sống ~7 ngày. Khuyên lấy bằng Extension.`,
+  };
+}
+
 document.addEventListener("alpine:init", () => {
   Alpine.data("wardenApp", () => ({
     accounts: [],
@@ -167,7 +340,7 @@ document.addEventListener("alpine:init", () => {
 
     // Modals
     showAddModal: false,
-    addForm: { id: "", name: "", cookies: "", vm_id: "", wake_interval_sec: "", notes: "", skip_live_check: false },
+    addForm: { id: "", name: "", cookies: "", vm_id: "", wake_interval_sec: "", notes: "", skip_live_check: false, upsert_existing: true },
     addError: "",
     addBusy: false,
 
@@ -342,27 +515,57 @@ document.addEventListener("alpine:init", () => {
     },
 
     openAdd() {
-      this.addForm = { id: "", name: "", cookies: "", vm_id: "", wake_interval_sec: "", notes: "", skip_live_check: false };
+      this.addForm = { id: "", name: "", cookies: "", vm_id: "", wake_interval_sec: "", notes: "", skip_live_check: false, upsert_existing: true };
       this.addError = "";
       this.showAddModal = true;
+    },
+
+    get addCookiePreview() {
+      return inspectPastedCookies(this.addForm.cookies, { detectMulti: true });
+    },
+
+    get updateCookiePreview() {
+      return inspectPastedCookies(this.cookieForm.cookies, { detectMulti: false });
+    },
+
+    onAddCookieInput() {
+      const split = splitLabeledCookieLine(this.addForm.cookies);
+      if (split.label && !this.addForm.name.trim()) {
+        this.addForm.name = split.label;
+        this.addForm.cookies = split.body;
+      }
+    },
+
+    moveAddToBulk() {
+      const raw = this.addForm.cookies;
+      this.closeAddModal();
+      this.openBulk();
+      this.bulkForm.raw_lines = raw;
+      this.bulkForm.upsert_existing = true;
     },
 
     async submitAdd() {
       this.addError = "";
       this.addBusy = true;
       try {
+        const prevIds = new Set(this.accounts.map((a) => a.id));
         const body = {
           id: this.addForm.id.trim() || null,
-          name: this.addForm.name.trim(),
+          name: this.addForm.name.trim() || null,
           cookies: this.addForm.cookies,
           vm_id: this.addForm.vm_id.trim() || null,
           wake_interval_sec: this.addForm.wake_interval_sec ? Number(this.addForm.wake_interval_sec) : null,
           notes: this.addForm.notes,
           skip_live_check: this.addForm.skip_live_check,
+          upsert_existing: Boolean(this.addForm.upsert_existing),
         };
-        await this.api("/api/accounts", { method: "POST", body: JSON.stringify(body) });
+        const acc = await this.api("/api/accounts", { method: "POST", body: JSON.stringify(body) });
         this.closeAddModal();
-        this.toast("Account added");
+        if (prevIds.has(acc.id)) {
+          this.toast(`Updated existing account ${acc.name} (${acc.id})`);
+        } else {
+          this.toast(`Account added: ${acc.name} (${acc.id})`);
+        }
       } catch (err) {
         this.addError = err.message;
       } finally {

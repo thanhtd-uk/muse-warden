@@ -255,18 +255,39 @@ def _parse_header_string(raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def split_labeled_cookie_input(raw_text: str) -> tuple[str | None, str]:
+    """Split an optional single-line `Label | <cookies>` or `Label\\t<cookies>` prefix safely."""
+    if not isinstance(raw_text, str):
+        return None, ""
+    s = raw_text.strip()
+    if not s or s[0] in ("{", "[", "#") or "\n" in s or "\r" in s:
+        return None, raw_text
+    for sep in ("|", "\t"):
+        if sep not in s:
+            continue
+        if sep == "\t" and s.count("\t") != 1:
+            continue
+        left, right = s.split(sep, 1)
+        left_s = left.strip()
+        right_s = right.strip()
+        if left_s and right_s and "=" not in left_s and ";" not in left_s:
+            return left_s, right_s
+    return None, raw_text
+
+
 def parse_cookies(raw_text: str) -> ParsedCookies:
     """Parse raw Cookie header, Netscape jar, Extension JSON, or Cookie-Editor JSON."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise CookieParseError("Cookie input cannot be empty.")
 
-    raw = raw_text.strip()
+    _, body = split_labeled_cookie_input(raw_text)
+    raw = body.strip()
     if raw[0] in ("{", "["):
         parsed_json = _parse_json_cookies(raw)
         if parsed_json is not None:
             return _finalize(parsed_json[0], parsed_json[1])
 
-    parsed_jar = _parse_netscape_jar(raw_text)
+    parsed_jar = _parse_netscape_jar(body)
     if parsed_jar is not None:
         return _finalize(parsed_jar[0], parsed_jar[1])
 

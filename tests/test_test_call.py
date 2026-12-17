@@ -483,8 +483,8 @@ def test_test_call_ui_smoke(tmp_path):
     with TestClient(app) as tc:
         ui = tc.get("/")
         assert ui.status_code == 200
-        assert "/static/styles.css?v=12" in ui.text
-        assert "/static/app.js?v=12" in ui.text
+        assert "/static/styles.css?v=13" in ui.text
+        assert "/static/app.js?v=13" in ui.text
         assert "Test Call" in ui.text
         assert 'x-show="callState.open"' in ui.text
         assert "openTestCall(acc)" in ui.text

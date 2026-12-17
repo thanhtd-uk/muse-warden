@@ -1033,3 +1033,60 @@ a.btn.primary:hover {
   gap: 6px;
   font-size: 13px;
 }
+
+.cookie-preview {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.cookie-preview-ok {
+  border-color: #3fb95066;
+  background: #2386361c;
+  color: #7ee787;
+}
+
+.cookie-preview-warn {
+  border-color: #d2992266;
+  background: #9e6a031c;
+  color: #e3b341;
+}
+
+.cookie-preview-bad {
+  border-color: #f8514966;
+  background: #da36331c;
+  color: #ffa198;
+}
+
+.cookie-preview-multi {
+  border-color: #388bfd66;
+  background: #1f6feb1c;
+  color: #79c0ff;
+}
+
+.adv-details {
+  margin: 10px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.adv-details summary {
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.adv-details[open] summary {
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+
+.adv-body {
+  padding: 10px;
+}

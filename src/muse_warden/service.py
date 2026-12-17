@@ -18,7 +18,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from muse_cli.bridge import to_messages as muse_to_messages
 
@@ -36,6 +36,7 @@ from .cookies import (
     is_one_tap_ready,
     needs_one_tap_renewal,
     parse_cookies,
+    split_labeled_cookie_input,
 )
 from .crypto import SecretBox, sanitize_error
 from .db import Database, normalize_slug
@@ -663,19 +664,32 @@ class MuseAccountService:
             return res[0], res[1], res[2]
         return res[0], res[1], fallback_parsed
 
-    async def create_account(self, data: AccountCreate) -> AccountPublic:
-        parsed = parse_cookies(data.cookies)
-        account_id = normalize_slug(data.id) if data.id else self.db.next_available_slug("acc-")
-        if self.db.get_account(account_id):
-            raise ValueError(f"Account `{account_id}` already exists.")
+    async def create_or_upsert_account(
+        self, data: AccountCreate
+    ) -> tuple[AccountPublic, Literal["created", "updated"]]:
+        extracted_label, cookie_body = split_labeled_cookie_input(data.cookies)
+        parsed = parse_cookies(cookie_body)
+        explicit_name = (data.name or "").strip() or (extracted_label or "").strip()
+        explicit_id = normalize_slug(data.id) if (data.id and data.id.strip()) else None
+        vm_id = data.vm_id.strip() if (data.vm_id and data.vm_id.strip()) else None
 
-        vm_id = data.vm_id.strip() if data.vm_id else None
+        matched: dict[str, Any] | None = None
+        if data.upsert_existing:
+            if explicit_id:
+                matched = self.db.get_account(explicit_id)
+            if matched is None and explicit_name:
+                matched = self.db.get_account_by_name_or_id(explicit_name)
+        elif explicit_id and self.db.get_account(explicit_id):
+            raise ValueError(f"Account `{explicit_id}` already exists.")
+
+        access_token: str | None = None
         cached_tokens_enc = None
-        init_status = AccountStatus.NEW.value if data.enabled else AccountStatus.DISABLED.value
-
         if not data.skip_live_check:
             access_token, discovered_vm, parsed = self._unpack_validation_result(
-                await self._validate_cookie_live(parsed, vm_id), parsed
+                await self._validate_cookie_live(
+                    parsed, vm_id or (matched.get("vm_id") if matched else None)
+                ),
+                parsed,
             )
             vm_id = vm_id or discovered_vm
             if access_token:
@@ -688,11 +702,32 @@ class MuseAccountService:
                     }
                 )
 
+        if data.upsert_existing and matched is None and vm_id:
+            matched = self.db.get_account_by_vm_id(vm_id)
+
+        if data.upsert_existing and matched is not None:
+            updated_pub = await self._apply_cookie_update_locked(
+                matched["id"],
+                None,
+                parsed,
+                access_token=access_token,
+                discovered_vm=vm_id,
+                live_checked=not data.skip_live_check,
+                event_type="COOKIE_UPDATED",
+                broadcast=True,
+            )
+            return updated_pub, "updated"
+
+        account_id = explicit_id or self.db.next_available_slug("acc-")
+        if self.db.get_account(account_id):
+            raise ValueError(f"Account `{account_id}` already exists.")
+
+        init_status = AccountStatus.NEW.value if data.enabled else AccountStatus.DISABLED.value
         now = time.time()
         next_check = now + random.uniform(1.0, 5.0) if data.enabled else None
         record = {
             "id": account_id,
-            "name": data.name.strip(),
+            "name": explicit_name or account_id,
             "notes": data.notes.strip(),
             "enabled": data.enabled,
             "cookies_enc": self.secret_box.encrypt_str(parsed.cookie_header),
@@ -718,7 +753,11 @@ class MuseAccountService:
             detail=f"cookie_fp={parsed.fingerprint} one_tap={parsed.has_one_tap} live_check={not data.skip_live_check}",
         )
         await self._broadcast_account(row)
-        return self._to_public(row)
+        return self._to_public(row), "created"
+
+    async def create_account(self, data: AccountCreate) -> AccountPublic:
+        acc, _ = await self.create_or_upsert_account(data)
+        return acc
 
     async def update_account(self, account_id: str, data: AccountUpdate) -> AccountPublic:
         async with self._runtime(account_id).lock:
@@ -928,14 +967,12 @@ class MuseAccountService:
                     continue
                 if stripped[0] in ("{", "["):
                     items.append(BulkImportItem(cookies=stripped))
-                elif "|" in stripped:
-                    name_part, cookie_part = stripped.split("|", 1)
-                    items.append(BulkImportItem(name=name_part.strip(), cookies=cookie_part.strip()))
-                elif "\t" in stripped and stripped.count("\t") == 1:
-                    name_part, cookie_part = stripped.split("\t", 1)
-                    items.append(BulkImportItem(name=name_part.strip(), cookies=cookie_part.strip()))
                 else:
-                    items.append(BulkImportItem(cookies=stripped))
+                    lbl, body = split_labeled_cookie_input(stripped)
+                    if lbl:
+                        items.append(BulkImportItem(name=lbl, cookies=body))
+                    else:
+                        items.append(BulkImportItem(cookies=stripped))
 
         if not items:
             raise ValueError("No valid import items provided.")

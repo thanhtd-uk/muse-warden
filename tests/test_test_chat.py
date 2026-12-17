@@ -1352,8 +1352,8 @@ def test_end_to_end_test_chat_api_and_ui_smoke(tmp_path):
         ui = client.get("/")
         assert ui.status_code == 200
         assert ui.headers.get("cache-control") == "no-cache, must-revalidate"
-        assert "/static/styles.css?v=12" in ui.text
-        assert "/static/app.js?v=12" in ui.text
+        assert "/static/styles.css?v=13" in ui.text
+        assert "/static/app.js?v=13" in ui.text
         assert "Test Chat" in ui.text
         assert "End &amp; Delete" in ui.text
         assert '@click="endTestChat()">Retry Delete' in ui.text

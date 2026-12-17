@@ -514,6 +514,52 @@ def test_legacy_db_migration_backfill_smart_upsert_and_extension_zip(tmp_path):
         assert bj["results"][1]["action"] == "created"
         assert bj["results"][1]["name"] == "NewAcc"
 
+        # POST /api/accounts with upsert_existing=True & blank name updates grko15 in-place via vm_id
+        add_upsert = client.post(
+            "/api/accounts",
+            json={
+                "name": "",
+                "cookies": json.dumps(
+                    {
+                        "cookies": {
+                            "hatch_sess": "for_legacy_vm_v2",
+                            ONE_TAP_COOKIE: "ot_v2",
+                        }
+                    }
+                ),
+                "upsert_existing": True,
+            },
+        )
+        assert add_upsert.status_code == 200
+        assert add_upsert.headers.get("x-account-action") == "updated"
+        assert add_upsert.json()["id"] == "grko15"
+        assert add_upsert.json()["name"] == "grko15-voice"
+
+        # POST /api/accounts with blank name + Label | JSON creates new account using label as name
+        add_labeled = client.post(
+            "/api/accounts",
+            json={
+                "cookies": f"LabeledAcc | {json.dumps({'cookies': {'hatch_sess': 'brand_new_lbl', ONE_TAP_COOKIE: 'ot_lbl'}})}",
+                "upsert_existing": False,
+                "skip_live_check": True,
+            },
+        )
+        assert add_labeled.status_code == 201
+        assert add_labeled.headers.get("x-account-action") == "created"
+        assert add_labeled.json()["name"] == "LabeledAcc"
+        assert add_labeled.json()["one_tap_ready"] is True
+
+        # PUT /api/accounts/{id}/cookie accepts Label | JSON directly
+        put_labeled = client.put(
+            f"/api/accounts/{add_labeled.json()['id']}/cookie",
+            json={
+                "cookies": f"LabeledAcc | {json.dumps({'cookies': {'hatch_sess': 'brand_new_lbl_2', ONE_TAP_COOKIE: 'ot_lbl_2'}})}",
+                "skip_live_check": True,
+            },
+        )
+        assert put_labeled.status_code == 200
+        assert put_labeled.json()["one_tap_ready"] is True
+
         # Extension zip endpoint returns valid offline MV3 bundle
         zresp = client.get("/api/extension.zip")
         assert zresp.status_code == 200

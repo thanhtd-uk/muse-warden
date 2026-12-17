@@ -217,9 +217,13 @@ def create_app(
         return service.list_accounts()
 
     @app.post("/api/accounts", response_model=AccountPublic, status_code=201)
-    async def create_account(payload: AccountCreate) -> AccountPublic:
+    async def create_account(payload: AccountCreate, response: Response) -> AccountPublic:
         try:
-            return await service.create_account(payload)
+            acc, action = await service.create_or_upsert_account(payload)
+            response.headers["X-Account-Action"] = action
+            if action == "updated":
+                response.status_code = 200
+            return acc
         except CookieParseError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except CookieExpiredError as exc:

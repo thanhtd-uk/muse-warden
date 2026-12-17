@@ -184,3 +184,29 @@ def test_needs_one_tap_renewal_thresholds_and_redaction():
     assert "secret_ot" not in redacted
     assert "secret_dev" not in redacted
     assert "secret_csrf" not in redacted
+
+
+def test_split_labeled_cookie_input_and_labeled_parse_cookies():
+    from muse_warden.cookies import ONE_TAP_COOKIE, split_labeled_cookie_input
+
+    ext_json = json.dumps(
+        {
+            "cookies": {"hatch_sess": "s_lbl", ONE_TAP_COOKIE: "ot_lbl"},
+            "expires": {"hatch_sess": 1850000000},
+        }
+    )
+    lbl, body = split_labeled_cookie_input(f"grko15 | {ext_json}")
+    assert lbl == "grko15"
+    assert body == ext_json
+
+    parsed = parse_cookies(f"grko15 | {ext_json}")
+    assert parsed.cookies["hatch_sess"] == "s_lbl"
+    assert parsed.has_one_tap is True
+    assert parsed.cookies_exp == {"hatch_sess": 1850000000}
+
+    # Cookie values containing '|' must NOT be mis-split as a label
+    raw_hdr = "Cookie: foo=bar|baz; hatch_sess=s_pipe"
+    lbl2, body2 = split_labeled_cookie_input(raw_hdr)
+    assert lbl2 is None
+    assert body2 == raw_hdr
+    assert parse_cookies(raw_hdr).cookies["hatch_sess"] == "s_pipe"

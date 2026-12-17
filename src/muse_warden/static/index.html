@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -150,36 +150,51 @@
       <h2>Add Muse Account</h2>
       <div class="error-box" x-show="addError" x-text="addError"></div>
       <div class="field">
-        <label>Display Name *</label>
-        <input type="text" x-model="addForm.name" placeholder="Muse 01" />
+        <label>Cookies * (Extension JSON khuyên dùng, <code>Name | JSON</code>, Cookie-Editor JSON, Netscape jar, hoặc Cookie header)</label>
+        <textarea rows="4" x-model="addForm.cookies" @input="onAddCookieInput()" placeholder='Dán dòng copy từ Muse Warden Extension ({"cookies":...} hoặc Name | {"cookies":...})'></textarea>
+        <div class="cookie-preview" x-show="addCookiePreview" :class="'cookie-preview-' + (addCookiePreview?.kind || 'ok')">
+          <div x-text="addCookiePreview?.text"></div>
+          <div x-show="addCookiePreview?.isMulti" style="margin-top:6px;">
+            <button type="button" class="sm primary" @click="moveAddToBulk()" x-text="'Chuyển ' + (addCookiePreview?.lineCount || 0) + ' dòng sang Bulk Import (Smart Upsert)'"></button>
+          </div>
+        </div>
       </div>
       <div class="field">
-        <label>Account Slug ID (optional, auto-generated acc-01... if blank)</label>
-        <input type="text" x-model="addForm.id" placeholder="acc-01" />
-      </div>
-      <div class="field">
-        <label>Cookies * (Raw header, bare <code>hatch_sess</code> value, Netscape cookies.txt, or Cookie-Editor JSON)</label>
-        <textarea rows="4" x-model="addForm.cookies" placeholder="hatch_sess=... hoặc dán trực tiếp giá trị hatch_sess"></textarea>
-      </div>
-      <div class="field">
-        <label>Cached VM ID (optional, auto-discovered when awake)</label>
-        <input type="text" x-model="addForm.vm_id" placeholder="vm-..." />
-      </div>
-      <div class="field">
-        <label>Wake Interval Override (seconds, blank = global default)</label>
-        <input type="number" x-model="addForm.wake_interval_sec" min="60" placeholder="600" />
+        <label>Display Name (tùy chọn — bỏ trống sẽ tự lấy từ <code>Name | ...</code> hoặc Slug ID)</label>
+        <input type="text" x-model="addForm.name" placeholder="Tự động (vd: acc-01... hoặc tên từ Extension)" />
       </div>
       <div class="field">
         <label>Notes</label>
-        <input type="text" x-model="addForm.notes" />
+        <input type="text" x-model="addForm.notes" placeholder="Ghi chú tùy chọn" />
       </div>
       <label class="checkbox-row">
-        <input type="checkbox" x-model="addForm.skip_live_check" />
-        <span>Skip live auth/check validation on save</span>
+        <input type="checkbox" x-model="addForm.upsert_existing" />
+        <span>Smart Upsert: Tự cập nhật lại acc cũ nếu trùng VM ID / Slug / Tên (chống tạo trùng VM)</span>
       </label>
+      <details class="adv-details">
+        <summary>Tùy chọn nâng cao (Slug ID, VM ID, Wake Interval, Skip Check)</summary>
+        <div class="adv-body">
+          <div class="field">
+            <label>Account Slug ID (optional, auto-generated acc-01... if blank)</label>
+            <input type="text" x-model="addForm.id" placeholder="acc-01" />
+          </div>
+          <div class="field">
+            <label>Cached VM ID (optional, auto-discovered when awake)</label>
+            <input type="text" x-model="addForm.vm_id" placeholder="vm-..." />
+          </div>
+          <div class="field">
+            <label>Wake Interval Override (seconds, blank = global default)</label>
+            <input type="number" x-model="addForm.wake_interval_sec" min="60" placeholder="600" />
+          </div>
+          <label class="checkbox-row" style="margin-bottom:0;">
+            <input type="checkbox" x-model="addForm.skip_live_check" />
+            <span>Skip live auth/check validation on save</span>
+          </label>
+        </div>
+      </details>
       <div class="modal-footer">
         <button @click="closeAddModal()">Cancel</button>
-        <button class="primary" :disabled="addBusy" @click="submitAdd()" x-text="addBusy ? 'Validating...' : 'Save Account'"></button>
+        <button class="primary" :disabled="addBusy || Boolean(addCookiePreview?.isMulti)" @click="submitAdd()" x-text="addBusy ? 'Validating...' : 'Save Account'"></button>
       </div>
     </div>
   </div>
@@ -228,8 +243,11 @@
       <p class="muted">Saved cookies are encrypted at rest and never displayed back. Paste new cookies below to overwrite.</p>
       <div class="error-box" x-show="cookieError" x-text="cookieError"></div>
       <div class="field">
-        <label>New Cookies *</label>
-        <textarea rows="5" x-model="cookieForm.cookies" placeholder="hatch_sess=... hoặc dán trực tiếp giá trị hatch_sess"></textarea>
+        <label>New Cookies * (Extension JSON khuyên dùng, <code>Name | JSON</code>, Cookie-Editor JSON, Netscape jar, hoặc Cookie header)</label>
+        <textarea rows="5" x-model="cookieForm.cookies" placeholder='Dán dòng copy từ Muse Warden Extension ({"cookies":...}) hoặc Cookie header'></textarea>
+        <div class="cookie-preview" x-show="updateCookiePreview" :class="'cookie-preview-' + (updateCookiePreview?.kind || 'ok')">
+          <div x-text="updateCookiePreview?.text"></div>
+        </div>
       </div>
       <label class="checkbox-row">
         <input type="checkbox" x-model="cookieForm.skip_live_check" />

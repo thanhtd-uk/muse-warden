@@ -27,13 +27,14 @@ class CircuitState(str, Enum):
 
 class AccountCreate(BaseModel):
     id: str | None = Field(default=None, max_length=64)
-    name: str = Field(..., min_length=1, max_length=120)
+    name: str | None = Field(default=None, max_length=120)
     cookies: str = Field(..., min_length=1)
     vm_id: str | None = Field(default=None, max_length=128)
     wake_interval_sec: int | None = Field(default=None, ge=60, le=86400)
     notes: str = Field(default="", max_length=500)
     enabled: bool = True
     skip_live_check: bool = False
+    upsert_existing: bool = False
 
 
 class AccountUpdate(BaseModel):
