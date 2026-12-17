@@ -156,3 +156,15 @@ In `hybrid` mode, newly minted `hatch_token`s activate cleanly through WARP (~56
    cp ./backups/warden-pre-v0.2.0-<timestamp>.db ./data/warden.db
    docker compose up --build -d
    ```
+
+---
+
+## 6. Long-Lived Sessions (`Set-Cookie` Rotation + Native One-Tap) & Offline MV3 Extension SOP
+
+`muse-warden` automatically persists `Set-Cookie` rotations on every `muse.ai` HTTPS response (including sleeping `/api/session` responses), refreshes `/api/session` every 12h, and runs `muse.ai`'s native **One-Tap Silent Renewal** (`/api/auth/native/restart` → `/saved-accounts` → `/one-tap-login`) proactively every **5 days (120h)** (before the 168h admission cliff) and reactively on `HTTP 401` whenever an account's cookie jar includes `__Host-hatch_one_tap`.
+
+### Zero-Friction Incognito Cookie Capture (No Cloudflare Access Friction)
+1. Click **Extension** in the `muse-warden` topbar and download `muse-warden-extension.zip` (`GET /api/extension.zip`).
+2. Unzip → open `chrome://extensions/` → enable **Developer mode** → **Load unpacked** → open **Details** and turn on **Allow in Incognito**.
+3. Turn on a clean US VPN, log into each `muse.ai` account in a fresh **Incognito** window (accept **Save Login / One-Tap** if prompted), press `Alt+Shift+M`, verify the green `One-Tap 90d ✓` pill, and click **+ Hàng đợi & Đóng** (or **Copy Cookie & Đóng** for a single account). The extension closes the Incognito window automatically without logging out.
+4. Turn off VPN, open `muse-warden`, click **Copy & Xóa** in the extension popup, and paste all queued lines once into **Bulk Import** with **Smart Upsert** enabled. `muse-warden` automatically matches existing accounts by `vm_id` / slug / name and revives them in place.

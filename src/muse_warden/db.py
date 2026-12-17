@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     cookies_enc TEXT NOT NULL,
     cookie_fingerprint TEXT NOT NULL,
     cookie_updated_at REAL NOT NULL,
+    cookies_exp_json TEXT NOT NULL DEFAULT '{}',
+    cookie_meta_json TEXT NOT NULL DEFAULT '{}',
+    cookie_rotated_at REAL,
+    last_onetap_at REAL,
+    last_session_check_at REAL,
     vm_id TEXT,
     node_id TEXT NOT NULL,
     cached_tokens_enc TEXT,
@@ -153,7 +158,24 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        migrations = (
+            ("cookies_exp_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("cookie_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("cookie_rotated_at", "REAL"),
+            ("last_onetap_at", "REAL"),
+            ("last_session_check_at", "REAL"),
+        )
+        for col, col_def in migrations:
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} {col_def}")
 
     def close(self) -> None:
         with self._lock:
@@ -178,6 +200,38 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def get_account_by_vm_id(self, vm_id: str) -> dict[str, Any] | None:
+        cleaned = (vm_id or "").strip()
+        if not cleaned:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE vm_id = ? ORDER BY created_at ASC, id ASC LIMIT 1",
+                (cleaned,),
+            ).fetchone()
+        return self._row_to_dict(row)
+
+    def get_account_by_name_or_id(self, key: str) -> dict[str, Any] | None:
+        cleaned = (key or "").strip()
+        if not cleaned:
+            return None
+        try:
+            slug = normalize_slug(cleaned)
+        except ValueError:
+            slug = None
+        with self._lock:
+            if slug:
+                row = self._conn.execute(
+                    "SELECT * FROM accounts WHERE id = ?", (slug,)
+                ).fetchone()
+                if row is not None:
+                    return self._row_to_dict(row)
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE LOWER(name) = LOWER(?) ORDER BY created_at ASC, id ASC LIMIT 1",
+                (cleaned,),
             ).fetchone()
         return self._row_to_dict(row)
 
@@ -206,12 +260,14 @@ class Database:
                 """
                 INSERT INTO accounts (
                     id, name, notes, enabled, cookies_enc, cookie_fingerprint,
-                    cookie_updated_at, vm_id, node_id, cached_tokens_enc,
+                    cookie_updated_at, cookies_exp_json, cookie_meta_json,
+                    cookie_rotated_at, last_onetap_at, last_session_check_at,
+                    vm_id, node_id, cached_tokens_enc,
                     identity_json, status, wake_interval_sec, last_checked_at,
                     last_alive_at, last_wake_at, next_check_at,
                     consecutive_failures, waking_attempts, last_error_code,
                     last_error_summary, alert_state_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["id"],
@@ -221,6 +277,11 @@ class Database:
                     record["cookies_enc"],
                     record["cookie_fingerprint"],
                     record.get("cookie_updated_at", now),
+                    record.get("cookies_exp_json", "{}"),
+                    record.get("cookie_meta_json", "{}"),
+                    record.get("cookie_rotated_at"),
+                    record.get("last_onetap_at"),
+                    record.get("last_session_check_at"),
                     record.get("vm_id"),
                     record["node_id"],
                     record.get("cached_tokens_enc"),
@@ -255,6 +316,11 @@ class Database:
             "cookies_enc",
             "cookie_fingerprint",
             "cookie_updated_at",
+            "cookies_exp_json",
+            "cookie_meta_json",
+            "cookie_rotated_at",
+            "last_onetap_at",
+            "last_session_check_at",
             "vm_id",
             "cached_tokens_enc",
             "identity_json",

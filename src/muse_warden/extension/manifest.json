@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Muse Warden Cookie Helper",
+  "version": "1.0.0",
+  "description": "Offline 1-click full HttpOnly cookie & One-Tap extractor + batch queue for muse-warden (Incognito SOP ready).",
+  "incognito": "spanning",
+  "permissions": [
+    "cookies",
+    "storage",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "https://muse.ai/*",
+    "https://*.muse.ai/*"
+  ],
+  "action": {
+    "default_title": "Muse Warden Cookie Helper",
+    "default_popup": "popup.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Open Muse Warden Cookie Helper"
+    }
+  }
+}

@@ -19,7 +19,7 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b(hatch_sess|cookie|authorization|bearer|token|access_token|hatch_token|app_secret)\s*[:=]\s*[^\s;,\"']+"
+    r"(?i)\b(__Host-hatch_one_tap|hatch_sess|hatch_native_auth_device|hatch_vml|hatch_native_auth_csrf|x-hatch-csrf-token|csrf_token|cookie|authorization|bearer|token|access_token|hatch_token|app_secret)\s*[:=]\s*[^\s;,\"']+"
 )
 _URL_CREDS_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")

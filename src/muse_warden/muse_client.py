@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from curl_cffi import CurlECode, CurlOpt, requests as rq
@@ -25,6 +25,7 @@ from muse_cli import cli as muse_cli_ops
 from muse_cli.gateway import (
     GATEWAY_HOST,
     HATCH_APP_ID,
+    UA,
     Gateway as _UpstreamGateway,
     GatewayError,
     _hatch_headers,
@@ -32,6 +33,15 @@ from muse_cli.gateway import (
 )
 from noise.connection import Keypair, NoiseConnection
 
+from .cookies import (
+    EPHEMERAL_AUTH_COOKIES,
+    ONE_TAP_COOKIE,
+    SESS_COOKIE,
+    VML_COOKIE,
+    apply_set_cookie_headers,
+    clean_auth_cookies,
+    finalize_cookie_dict,
+)
 from .crypto import sanitize_error
 from .voice_protocol import (
     VoiceProtocolError,
@@ -50,6 +60,10 @@ class MuseClientError(RuntimeError):
 
 class CookieExpiredError(MuseClientError):
     """HTTP 401/403 on cookie-authenticated muse.ai endpoints."""
+
+
+class OneTapRenewalError(MuseClientError):
+    """Non-retryable rejection during muse.ai native One-Tap silent session renewal."""
 
 
 class BearerRejectedError(MuseClientError):
@@ -414,6 +428,8 @@ Gateway = _WardenGateway
 class MuseClient:
     """Stateless per-call wrapper around muse.ai HTTPS + muse_cli.Gateway."""
 
+    supports_cookie_harvest: bool = True
+
     def __init__(
         self,
         http_timeout_sec: float = 15.0,
@@ -486,6 +502,43 @@ class MuseClient:
             )
         raise TransientGatewayError(f"{endpoint} HTTP {status}: {body_preview}")
 
+    @staticmethod
+    def _extract_set_cookies(resp: Any) -> list[str]:
+        headers = getattr(resp, "headers", None)
+        if headers is None:
+            return []
+        if hasattr(headers, "get_list"):
+            vals = headers.get_list("set-cookie")
+            return [str(v) for v in vals if v]
+        if hasattr(headers, "getlist"):
+            vals = headers.getlist("Set-Cookie") or headers.getlist("set-cookie")
+            return [str(v) for v in vals if v]
+        if hasattr(headers, "get_all"):
+            vals = headers.get_all("Set-Cookie") or headers.get_all("set-cookie")
+            return [str(v) for v in vals if v]
+        if isinstance(headers, Mapping):
+            out: list[str] = []
+            for k, v in headers.items():
+                if str(k).lower() == "set-cookie":
+                    if isinstance(v, (list, tuple)):
+                        out.extend(str(item) for item in v if item)
+                    elif v:
+                        out.append(str(v))
+            return out
+        return []
+
+    @classmethod
+    def _emit_set_cookies(
+        cls,
+        resp: Any,
+        cookie_sink: Callable[[list[str]], None] | None,
+    ) -> None:
+        if cookie_sink is None:
+            return
+        raw_list = cls._extract_set_cookies(resp)
+        if raw_list:
+            cookie_sink(raw_list)
+
     def _post_json(
         self,
         url: str,
@@ -495,6 +548,8 @@ class MuseClient:
         json_body: dict[str, Any] | None = None,
         raw_data: bytes | None = None,
         timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         headers = _hatch_headers(cookies, access_token)
         req_timeout = (
@@ -518,6 +573,7 @@ class MuseClient:
 
         if resp.status_code != 200:
             self._raise_for_http_error(endpoint, resp, bearer_auth=(access_token is not None))
+        self._emit_set_cookies(resp, cookie_sink)
         try:
             data = resp.json() if resp.text else {}
         except ValueError as exc:
@@ -526,20 +582,33 @@ class MuseClient:
             raise TransientGatewayError(f"{endpoint} unexpected payload type")
         return resp.status_code, data
 
-    def fetch_access_token(self, cookies: str, timeout: float | None = None) -> str:
+    def fetch_access_token(
+        self,
+        cookies: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> str:
         _, data = self._post_json(
             "https://muse.ai/api/auth/check",
             "auth/check",
             cookies=cookies,
             raw_data=b"",
             timeout=timeout,
+            cookie_sink=cookie_sink,
         )
         token = data.get("access_token")
         if not token:
             raise CookieExpiredError("auth/check missing access_token")
         return str(token)
 
-    def fetch_session_info(self, cookies: str, timeout: float | None = None) -> dict[str, Any]:
+    def fetch_session_info(
+        self,
+        cookies: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> dict[str, Any]:
         headers = _hatch_headers(cookies)
         req_timeout = (
             self.http_timeout_sec
@@ -558,6 +627,9 @@ class MuseClient:
 
         if resp.status_code != 200:
             self._raise_for_http_error("api/session", resp)
+        # Always harvest Set-Cookie before evaluating status/vm_id so rotated cookies
+        # from sleeping/unavailable VMs are never discarded.
+        self._emit_set_cookies(resp, cookie_sink)
         try:
             info = resp.json()
         except ValueError as exc:
@@ -574,7 +646,13 @@ class MuseClient:
         return info
 
     def fetch_hatch_token(
-        self, cookies: str, access_token: str, vm_id: str, timeout: float | None = None
+        self,
+        cookies: str,
+        access_token: str,
+        vm_id: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
     ) -> str:
         _, data = self._post_json(
             "https://muse.ai/api/hatch/token",
@@ -583,6 +661,7 @@ class MuseClient:
             access_token=access_token,
             json_body={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
             timeout=timeout,
+            cookie_sink=cookie_sink,
         )
         token = data.get("token")
         if not token:
@@ -596,6 +675,8 @@ class MuseClient:
         vm_id: str,
         retry_count: int = 0,
         timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
     ) -> dict[str, Any]:
         # Always pass Bearer access_token in header, matching muse_cli.cli.cmd_wake.
         _, data = self._post_json(
@@ -605,8 +686,184 @@ class MuseClient:
             access_token=access_token,
             json_body={"vm_id": vm_id, "retry_count": retry_count},
             timeout=timeout,
+            cookie_sink=cookie_sink,
         )
         return data
+
+    def renew_one_tap(
+        self,
+        cookies_map: Mapping[str, str],
+        cookies_exp: Mapping[str, int] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Silently renew hatch_sess (+30d), device (+30d), and __Host-hatch_one_tap (+90d)."""
+        base_cookies, base_exp = clean_auth_cookies(cookies_map, cookies_exp)
+        if not base_cookies.get(ONE_TAP_COOKIE):
+            raise OneTapRenewalError("Account lacks __Host-hatch_one_tap cookie")
+
+        flow_jar: dict[str, str] = {
+            k: v
+            for k, v in base_cookies.items()
+            if k not in (SESS_COOKIE, VML_COOKIE) and k not in EPHEMERAL_AUTH_COOKIES
+        }
+        flow_exp: dict[str, int] = {k: v for k, v in base_exp.items() if k in flow_jar}
+
+        base_headers = {
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/login",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        req_timeout = (
+            self.http_timeout_sec
+            if timeout is None
+            else min(self.http_timeout_sec, max(1.0, float(timeout)))
+        )
+
+        def _post_native(
+            session: Any,
+            endpoint: str,
+            payload: dict[str, Any],
+            csrf_token: str | None = None,
+        ) -> Any:
+            hdrs = dict(base_headers)
+            if csrf_token:
+                hdrs["X-Hatch-CSRF-Token"] = csrf_token
+            hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in flow_jar.items() if v)
+            try:
+                resp = session.post(
+                    f"https://muse.ai/api/auth/native/{endpoint}",
+                    headers=hdrs,
+                    data=json.dumps(payload),
+                    timeout=req_timeout,
+                    allow_redirects=False,
+                )
+            except Exception as exc:
+                raise TransientGatewayError(
+                    f"one-tap /{endpoint} request error: {sanitize_error(str(exc))}"
+                ) from exc
+
+            status = int(resp.status_code)
+            if status == 429:
+                retry_after = parse_retry_after(
+                    resp.headers.get("Retry-After") if getattr(resp, "headers", None) else None
+                )
+                raise RateLimitError(
+                    f"one-tap /{endpoint} HTTP 429 rate limited",
+                    retry_after_sec=retry_after,
+                )
+            if status >= 500:
+                body_preview = sanitize_error(getattr(resp, "text", "") or "", max_len=140)
+                raise TransientGatewayError(
+                    f"one-tap /{endpoint} HTTP {status}: {body_preview}"
+                )
+
+            set_cookies = self._extract_set_cookies(resp)
+            if set_cookies:
+                apply_set_cookie_headers(
+                    flow_jar,
+                    flow_exp,
+                    set_cookies,
+                    ignore_deletions=False,
+                    allow_ephemeral=True,
+                )
+            return resp
+
+        with rq.Session(**self._session_kwargs()) as session:
+            r_restart = _post_native(session, "restart", {})
+            if int(r_restart.status_code) not in (200, 201):
+                raise OneTapRenewalError(
+                    f"one-tap /restart HTTP {r_restart.status_code}"
+                )
+            try:
+                j_restart = r_restart.json() if r_restart.text else {}
+            except ValueError as exc:
+                raise TransientGatewayError("one-tap /restart returned non-JSON") from exc
+            csrf = j_restart.get("csrf_token") if isinstance(j_restart, dict) else None
+            if not isinstance(csrf, str) or not csrf.strip():
+                raise OneTapRenewalError("one-tap /restart missing csrf_token")
+
+            saved_accounts = (
+                j_restart.get("saved_accounts") if isinstance(j_restart, dict) else None
+            )
+            if not isinstance(saved_accounts, list) or not saved_accounts:
+                r_saved = _post_native(session, "saved-accounts", {}, csrf_token=csrf)
+                if int(r_saved.status_code) != 200:
+                    raise OneTapRenewalError(
+                        f"one-tap /saved-accounts HTTP {r_saved.status_code}"
+                    )
+                try:
+                    j_saved = r_saved.json() if r_saved.text else {}
+                except ValueError as exc:
+                    raise TransientGatewayError(
+                        "one-tap /saved-accounts returned non-JSON"
+                    ) from exc
+                saved_accounts = (
+                    j_saved.get("saved_accounts") if isinstance(j_saved, dict) else None
+                )
+
+            candidate = next(
+                (
+                    item
+                    for item in (saved_accounts or [])
+                    if isinstance(item, dict)
+                    and isinstance(item.get("saved_account_id"), str)
+                    and item["saved_account_id"].strip()
+                    and item.get("one_tap_available", True) is not False
+                ),
+                None,
+            )
+            if not candidate:
+                raise OneTapRenewalError("No saved One-Tap account available")
+
+            r_login = _post_native(
+                session,
+                "one-tap-login",
+                {
+                    "saved_account_id": candidate["saved_account_id"],
+                    "security_key_related_origins": False,
+                },
+                csrf_token=csrf,
+            )
+            login_status = int(r_login.status_code)
+            if login_status not in (200, 201, 302, 303):
+                raise OneTapRenewalError(
+                    f"one-tap /one-tap-login rejected (HTTP {login_status})"
+                )
+            if login_status in (200, 201):
+                try:
+                    j_login = r_login.json() if r_login.text else {}
+                except ValueError:
+                    j_login = {}
+                if isinstance(j_login, dict):
+                    if j_login.get("one_tap") == "unavailable":
+                        reason = sanitize_error(str(j_login.get("reason") or "unavailable"), max_len=80)
+                        raise OneTapRenewalError(f"one-tap unavailable ({reason})")
+                    if j_login.get("registration_state") == "two_factor_required":
+                        raise OneTapRenewalError("one-tap requires 2FA")
+                    if j_login.get("reactivation_required") is True:
+                        raise OneTapRenewalError("one-tap requires account reactivation")
+
+        if not flow_jar.get(SESS_COOKIE):
+            raise OneTapRenewalError("one-tap-login did not issue a new hatch_sess")
+
+        merged_cookies = {
+            **{k: v for k, v in base_cookies.items() if k not in EPHEMERAL_AUTH_COOKIES},
+            **{k: v for k, v in flow_jar.items() if v and k not in EPHEMERAL_AUTH_COOKIES},
+        }
+        merged_exp = {
+            **{k: v for k, v in base_exp.items() if k not in EPHEMERAL_AUTH_COOKIES},
+            **{k: v for k, v in flow_exp.items() if k not in EPHEMERAL_AUTH_COOKIES},
+        }
+        parsed = finalize_cookie_dict(merged_cookies, merged_exp)
+        return {
+            "parsed": parsed,
+            "display_label": candidate.get("display_label"),
+        }
 
     def _open_gateway_once(
         self,

@@ -24,7 +24,19 @@ from muse_cli.bridge import to_messages as muse_to_messages
 
 from .alerts import AlertNotifier
 from .config import Settings
-from .cookies import CookieParseError, parse_cookies
+from .cookies import (
+    ONE_TAP_COOKIE,
+    SESS_COOKIE,
+    VML_COOKIE,
+    CookieParseError,
+    ParsedCookies,
+    apply_set_cookie_headers,
+    cookie_meta_from_parsed,
+    finalize_cookie_dict,
+    is_one_tap_ready,
+    needs_one_tap_renewal,
+    parse_cookies,
+)
 from .crypto import SecretBox, sanitize_error
 from .db import Database, normalize_slug
 from .models import (
@@ -71,6 +83,7 @@ from .muse_client import (
     MediaTooLargeError,
     MuseClient,
     MuseClientError,
+    OneTapRenewalError,
     RateLimitError,
     SendDeliveryUnknownError,
     SessionNotFoundError,
@@ -92,6 +105,31 @@ from .voice_protocol import VoiceProtocolError, parse_offer_sdp
 logger = logging.getLogger("muse_warden.service")
 voice_logger = logging.getLogger("muse_warden.voice")
 TOKEN_CACHE_TTL_SEC = 15 * 60
+SESSION_REFRESH_INTERVAL_SEC = 12 * 3600
+ONETAP_PROACTIVE_RETRY_SEC = 7200
+ONETAP_REACTIVE_COOLDOWN_SEC = 1800
+
+
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _opt_pos_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if fv > 0 else None
 
 
 class AccountNotFoundError(KeyError):
@@ -302,6 +340,8 @@ class MuseAccountService:
                 identity = json.loads(row["identity_json"])
             except Exception:
                 identity = None
+        cookie_meta = _safe_json_dict(row.get("cookie_meta_json"))
+        cookie_exp = _safe_json_dict(row.get("cookies_exp_json"))
         eff_interval = row.get("wake_interval_sec") or self.settings.warden_default_interval_sec
         return AccountPublic(
             id=row["id"],
@@ -310,6 +350,13 @@ class MuseAccountService:
             enabled=bool(row["enabled"]),
             cookie_fingerprint=row["cookie_fingerprint"],
             cookie_updated_at=row["cookie_updated_at"],
+            cookie_rotated_at=row.get("cookie_rotated_at"),
+            last_onetap_at=row.get("last_onetap_at"),
+            cookie_count=int(cookie_meta.get("cookie_count") or 1),
+            one_tap_ready=is_one_tap_ready(cookie_meta, cookie_exp),
+            sess_expires_at=_opt_pos_float(cookie_exp.get(SESS_COOKIE)),
+            onetap_expires_at=_opt_pos_float(cookie_exp.get(ONE_TAP_COOKIE)),
+            vml_expires_at=_opt_pos_float(cookie_exp.get(VML_COOKIE)),
             vm_id=row["vm_id"],
             status=AccountStatus(row["status"]),
             effective_interval_sec=eff_interval,
@@ -326,6 +373,27 @@ class MuseAccountService:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
+
+    def startup_backfill_cookie_meta(self) -> int:
+        """Populate non-secret cookie_meta_json for legacy accounts created before migration."""
+        updated_count = 0
+        for row in self.db.list_accounts():
+            meta = _safe_json_dict(row.get("cookie_meta_json"))
+            if "cookie_count" in meta:
+                continue
+            try:
+                raw_cookie = self.secret_box.decrypt_str(row["cookies_enc"])
+                parsed = parse_cookies(raw_cookie)
+            except Exception:
+                continue
+            fields: dict[str, Any] = {
+                "cookie_meta_json": json.dumps(cookie_meta_from_parsed(parsed), separators=(",", ":")),
+            }
+            if parsed.cookies_exp and not _safe_json_dict(row.get("cookies_exp_json")):
+                fields["cookies_exp_json"] = json.dumps(parsed.cookies_exp, separators=(",", ":"))
+            self.db.update_account(row["id"], fields)
+            updated_count += 1
+        return updated_count
 
     def list_accounts(self) -> list[AccountPublic]:
         return [self._to_public(r) for r in self.db.list_accounts()]
@@ -362,22 +430,213 @@ class MuseAccountService:
         await self.broker.publish("account_updated", self._to_public(row).model_dump())
         await self.broker.publish("system_updated", self.get_system_status().model_dump())
 
+    # -- Client Call Wrappers (Stub-Compatible Cookie Harvesting) -------------
+
+    async def _call_fetch_access_token(
+        self,
+        cookies: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> str:
+        harvest = bool(getattr(self.client, "supports_cookie_harvest", False)) and cookie_sink is not None
+        if harvest:
+            if timeout is not None:
+                return await self._run_io(
+                    self.client.fetch_access_token, cookies, timeout, cookie_sink=cookie_sink
+                )
+            return await self._run_io(
+                self.client.fetch_access_token, cookies, cookie_sink=cookie_sink
+            )
+        if timeout is not None:
+            return await self._run_io(self.client.fetch_access_token, cookies, timeout)
+        return await self._run_io(self.client.fetch_access_token, cookies)
+
+    async def _call_fetch_session_info(
+        self,
+        cookies: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> dict[str, Any]:
+        harvest = bool(getattr(self.client, "supports_cookie_harvest", False)) and cookie_sink is not None
+        if harvest:
+            if timeout is not None:
+                return await self._run_io(
+                    self.client.fetch_session_info, cookies, timeout, cookie_sink=cookie_sink
+                )
+            return await self._run_io(
+                self.client.fetch_session_info, cookies, cookie_sink=cookie_sink
+            )
+        if timeout is not None:
+            return await self._run_io(self.client.fetch_session_info, cookies, timeout)
+        return await self._run_io(self.client.fetch_session_info, cookies)
+
+    async def _call_fetch_hatch_token(
+        self,
+        cookies: str,
+        access_token: str,
+        vm_id: str,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> str:
+        harvest = bool(getattr(self.client, "supports_cookie_harvest", False)) and cookie_sink is not None
+        if harvest:
+            if timeout is not None:
+                return await self._run_io(
+                    self.client.fetch_hatch_token,
+                    cookies,
+                    access_token,
+                    vm_id,
+                    timeout,
+                    cookie_sink=cookie_sink,
+                )
+            return await self._run_io(
+                self.client.fetch_hatch_token,
+                cookies,
+                access_token,
+                vm_id,
+                cookie_sink=cookie_sink,
+            )
+        if timeout is not None:
+            return await self._run_io(
+                self.client.fetch_hatch_token, cookies, access_token, vm_id, timeout
+            )
+        return await self._run_io(
+            self.client.fetch_hatch_token, cookies, access_token, vm_id
+        )
+
+    async def _call_wake_vm(
+        self,
+        cookies: str,
+        access_token: str,
+        vm_id: str,
+        retry_count: int = 0,
+        timeout: float | None = None,
+        *,
+        cookie_sink: Callable[[list[str]], None] | None = None,
+    ) -> dict[str, Any]:
+        harvest = bool(getattr(self.client, "supports_cookie_harvest", False)) and cookie_sink is not None
+        if harvest:
+            if timeout is not None:
+                return await self._run_io(
+                    self.client.wake_vm,
+                    cookies,
+                    access_token,
+                    vm_id,
+                    retry_count,
+                    timeout,
+                    cookie_sink=cookie_sink,
+                )
+            return await self._run_io(
+                self.client.wake_vm,
+                cookies,
+                access_token,
+                vm_id,
+                retry_count,
+                cookie_sink=cookie_sink,
+            )
+        if timeout is not None:
+            return await self._run_io(
+                self.client.wake_vm, cookies, access_token, vm_id, retry_count, timeout
+            )
+        return await self._run_io(
+            self.client.wake_vm, cookies, access_token, vm_id, retry_count
+        )
+
+    def _persist_cookie_jar(
+        self,
+        row: dict[str, Any],
+        parsed: ParsedCookies,
+        *,
+        one_tap_renewed: bool = False,
+        session_checked: bool = False,
+        event_type: str | None = None,
+        event_detail: str = "",
+    ) -> str:
+        """Persist rotated or One-Tap-renewed cookies without clobbering concurrent user edits."""
+        account_id = row["id"]
+        latest = self.db.get_account(account_id)
+        if latest is None:
+            return parsed.cookie_header
+        if latest["cookie_fingerprint"] != row["cookie_fingerprint"]:
+            # Another coroutine or manual update replaced cookies concurrently.
+            row.update(latest)
+            fresh_cookies = self.secret_box.decrypt_str(latest["cookies_enc"])
+            row["_decrypted_cookies"] = fresh_cookies
+            return fresh_cookies
+
+        now = time.time()
+        fp_changed = parsed.fingerprint != row["cookie_fingerprint"]
+        fields: dict[str, Any] = {
+            "cookies_enc": self.secret_box.encrypt_str(parsed.cookie_header),
+            "cookie_fingerprint": parsed.fingerprint,
+            "cookies_exp_json": json.dumps(parsed.cookies_exp, separators=(",", ":")),
+            "cookie_meta_json": json.dumps(cookie_meta_from_parsed(parsed), separators=(",", ":")),
+        }
+        if fp_changed or one_tap_renewed:
+            fields["cookie_rotated_at"] = now
+        if one_tap_renewed:
+            fields["last_onetap_at"] = now
+            fields["cached_tokens_enc"] = None
+        if session_checked:
+            fields["last_session_check_at"] = now
+
+        updated = self.db.update_account(account_id, fields)
+        if updated is not None:
+            row.update(updated)
+            row["_decrypted_cookies"] = parsed.cookie_header
+        if event_type:
+            self.db.append_event(
+                account_id,
+                event_type=event_type,
+                old_status=row.get("status"),
+                new_status=row.get("status"),
+                detail=sanitize_error(event_detail, max_len=180),
+            )
+        return parsed.cookie_header
+
     # -- Live Cookie Validation + CRUD ----------------------------------------
 
     async def _validate_cookie_live(
-        self, cookie_header: str, known_vm_id: str | None = None
-    ) -> tuple[str | None, str | None]:
-        """Validate cookies via /api/auth/check and try discovering vm_id if missing."""
+        self,
+        parsed_or_header: ParsedCookies | str,
+        known_vm_id: str | None = None,
+    ) -> tuple[str | None, str | None, ParsedCookies]:
+        """Validate cookies via /api/auth/check and try discovering vm_id, harvesting Set-Cookie."""
+        parsed = (
+            parsed_or_header
+            if isinstance(parsed_or_header, ParsedCookies)
+            else parse_cookies(parsed_or_header)
+        )
+        cur_cookies = dict(parsed.cookies)
+        cur_exp = dict(parsed.cookies_exp)
+        harvested: list[str] = []
+
+        def _sink(items: list[str]) -> None:
+            harvested.extend(items)
+
         async with self.limiter.interactive_slot():
             try:
-                access_token = await self._run_io(self.client.fetch_access_token, cookie_header)
+                access_token = await self._call_fetch_access_token(
+                    parsed.cookie_header, cookie_sink=_sink
+                )
             except RateLimitError as exc:
                 await self.limiter.on_rate_limit(exc.retry_after_sec)
                 raise
+
+            if harvested:
+                apply_set_cookie_headers(cur_cookies, cur_exp, harvested, ignore_deletions=True)
+                harvested.clear()
+                parsed = finalize_cookie_dict(cur_cookies, cur_exp)
+
             vm_id = known_vm_id
             if not vm_id:
                 try:
-                    info = await self._run_io(self.client.fetch_session_info, cookie_header)
+                    info = await self._call_fetch_session_info(
+                        parsed.cookie_header, cookie_sink=_sink
+                    )
                     vm_id = info.get("vm_id")
                 except VmSleepingError:
                     # Cookie is valid even if VM is currently asleep.
@@ -387,7 +646,22 @@ class MuseAccountService:
                     raise
                 except TransientGatewayError:
                     vm_id = None
-            return access_token, vm_id
+                finally:
+                    if harvested:
+                        apply_set_cookie_headers(
+                            cur_cookies, cur_exp, harvested, ignore_deletions=True
+                        )
+                        harvested.clear()
+                        parsed = finalize_cookie_dict(cur_cookies, cur_exp)
+            return access_token, vm_id, parsed
+
+    @staticmethod
+    def _unpack_validation_result(
+        res: tuple[Any, ...], fallback_parsed: ParsedCookies
+    ) -> tuple[str | None, str | None, ParsedCookies]:
+        if len(res) >= 3 and isinstance(res[2], ParsedCookies):
+            return res[0], res[1], res[2]
+        return res[0], res[1], fallback_parsed
 
     async def create_account(self, data: AccountCreate) -> AccountPublic:
         parsed = parse_cookies(data.cookies)
@@ -400,8 +674,8 @@ class MuseAccountService:
         init_status = AccountStatus.NEW.value if data.enabled else AccountStatus.DISABLED.value
 
         if not data.skip_live_check:
-            access_token, discovered_vm = await self._validate_cookie_live(
-                parsed.cookie_header, vm_id
+            access_token, discovered_vm, parsed = self._unpack_validation_result(
+                await self._validate_cookie_live(parsed, vm_id), parsed
             )
             vm_id = vm_id or discovered_vm
             if access_token:
@@ -424,6 +698,11 @@ class MuseAccountService:
             "cookies_enc": self.secret_box.encrypt_str(parsed.cookie_header),
             "cookie_fingerprint": parsed.fingerprint,
             "cookie_updated_at": now,
+            "cookies_exp_json": json.dumps(parsed.cookies_exp, separators=(",", ":")),
+            "cookie_meta_json": json.dumps(cookie_meta_from_parsed(parsed), separators=(",", ":")),
+            "cookie_rotated_at": None,
+            "last_onetap_at": now if parsed.has_one_tap else None,
+            "last_session_check_at": now if not data.skip_live_check else None,
             "vm_id": vm_id,
             "node_id": secrets.token_hex(8),
             "cached_tokens_enc": cached_tokens_enc,
@@ -436,7 +715,7 @@ class MuseAccountService:
             account_id,
             event_type="ACCOUNT_CREATED",
             new_status=init_status,
-            detail=f"cookie_fp={parsed.fingerprint} live_check={not data.skip_live_check}",
+            detail=f"cookie_fp={parsed.fingerprint} one_tap={parsed.has_one_tap} live_check={not data.skip_live_check}",
         )
         await self._broadcast_account(row)
         return self._to_public(row)
@@ -479,23 +758,22 @@ class MuseAccountService:
         await self._broadcast_account(updated)
         return self._to_public(updated)
 
-    async def update_cookie(self, account_id: str, raw_cookies: str, skip_live_check: bool = False) -> AccountPublic:
-        existing = self.db.get_account(account_id)
-        if not existing:
-            raise AccountNotFoundError(account_id)
-
-        expected_node_id = existing["node_id"]
-        parsed = parse_cookies(raw_cookies)
-        discovered_vm = None
-        access_token = None
-        if not skip_live_check:
-            access_token, discovered_vm = await self._validate_cookie_live(
-                parsed.cookie_header, existing.get("vm_id")
-            )
-
-        async with self._runtime(account_id).lock:
+    async def _apply_cookie_update_locked(
+        self,
+        account_id: str,
+        expected_node_id: str | None,
+        parsed: ParsedCookies,
+        *,
+        access_token: str | None,
+        discovered_vm: str | None,
+        live_checked: bool,
+        event_type: str = "COOKIE_UPDATED",
+        broadcast: bool = True,
+    ) -> AccountPublic:
+        rt = self._runtime(account_id)
+        async with rt.lock:
             latest = self.db.get_account(account_id)
-            if not latest or latest["node_id"] != expected_node_id:
+            if not latest or (expected_node_id is not None and latest["node_id"] != expected_node_id):
                 raise AccountNotFoundError(account_id)
 
             vm_id = latest.get("vm_id") or discovered_vm
@@ -511,6 +789,7 @@ class MuseAccountService:
                 )
 
             now = time.time()
+            rt.onetap_backoff_until = 0.0
             new_status = AccountStatus.NEW.value if latest["enabled"] else AccountStatus.DISABLED.value
             try:
                 alert_state = json.loads(latest.get("alert_state_json") or "{}")
@@ -525,6 +804,11 @@ class MuseAccountService:
                     "cookies_enc": self.secret_box.encrypt_str(parsed.cookie_header),
                     "cookie_fingerprint": parsed.fingerprint,
                     "cookie_updated_at": now,
+                    "cookies_exp_json": json.dumps(parsed.cookies_exp, separators=(",", ":")),
+                    "cookie_meta_json": json.dumps(cookie_meta_from_parsed(parsed), separators=(",", ":")),
+                    "cookie_rotated_at": None,
+                    "last_onetap_at": now if parsed.has_one_tap else None,
+                    "last_session_check_at": now if live_checked else None,
                     "vm_id": vm_id,
                     "cached_tokens_enc": cached_tokens_enc,
                     "status": new_status,
@@ -540,15 +824,39 @@ class MuseAccountService:
                 raise AccountNotFoundError(account_id)
             self.db.append_event(
                 account_id,
-                event_type="COOKIE_UPDATED",
+                event_type=event_type,
                 old_status=latest["status"],
                 new_status=new_status,
-                detail=f"cookie_fp={parsed.fingerprint} live_check={not skip_live_check}",
+                detail=f"cookie_fp={parsed.fingerprint} one_tap={parsed.has_one_tap} live_check={live_checked}",
             )
             self.db.reset_test_chat_cleanups_for_account(account_id, now)
             self.db.reset_test_voice_call_cleanups_for_account(account_id, now)
-        await self._broadcast_account(updated)
+        if broadcast:
+            await self._broadcast_account(updated)
         return self._to_public(updated)
+
+    async def update_cookie(self, account_id: str, raw_cookies: str, skip_live_check: bool = False) -> AccountPublic:
+        existing = self.db.get_account(account_id)
+        if not existing:
+            raise AccountNotFoundError(account_id)
+
+        expected_node_id = existing["node_id"]
+        parsed = parse_cookies(raw_cookies)
+        discovered_vm = None
+        access_token = None
+        if not skip_live_check:
+            access_token, discovered_vm, parsed = self._unpack_validation_result(
+                await self._validate_cookie_live(parsed, existing.get("vm_id")), parsed
+            )
+
+        return await self._apply_cookie_update_locked(
+            account_id,
+            expected_node_id,
+            parsed,
+            access_token=access_token,
+            discovered_vm=discovered_vm,
+            live_checked=not skip_live_check,
+        )
 
     async def delete_account(self, account_id: str) -> bool:
         for vcall in self.db.list_test_voice_calls_for_account(account_id):
@@ -618,7 +926,9 @@ class MuseAccountService:
                 stripped = line.strip()
                 if not stripped or stripped.startswith("#"):
                     continue
-                if "|" in stripped:
+                if stripped[0] in ("{", "["):
+                    items.append(BulkImportItem(cookies=stripped))
+                elif "|" in stripped:
                     name_part, cookie_part = stripped.split("|", 1)
                     items.append(BulkImportItem(name=name_part.strip(), cookies=cookie_part.strip()))
                 elif "\t" in stripped and stripped.count("\t") == 1:
@@ -632,6 +942,7 @@ class MuseAccountService:
 
         results: list[BulkImportRowResult] = []
         created_count = 0
+        updated_count = 0
         failed_count = 0
         total = len(items)
         now = time.time()
@@ -640,19 +951,26 @@ class MuseAccountService:
         for idx, item in enumerate(items):
             try:
                 parsed = parse_cookies(item.cookies)
-                account_id = (
-                    normalize_slug(item.id)
-                    if item.id
-                    else self.db.next_available_slug(req.prefix)
-                )
-                if self.db.get_account(account_id):
-                    raise ValueError(f"Account `{account_id}` already exists.")
-                acc_name = (item.name or account_id).strip()
                 vm_id = item.vm_id.strip() if item.vm_id else None
+                matched: dict[str, Any] | None = None
+
+                if req.upsert_existing:
+                    if item.id:
+                        matched = self.db.get_account(normalize_slug(item.id))
+                    if matched is None and item.name:
+                        matched = self.db.get_account_by_name_or_id(item.name)
+
+                need_live = bool(
+                    req.validate_live or (req.upsert_existing and matched is None and not vm_id)
+                )
+                access_token: str | None = None
                 cached_tokens_enc = None
-                if req.validate_live:
-                    access_token, discovered_vm = await self._validate_cookie_live(
-                        parsed.cookie_header, vm_id
+                if need_live:
+                    access_token, discovered_vm, parsed = self._unpack_validation_result(
+                        await self._validate_cookie_live(
+                            parsed, vm_id or (matched.get("vm_id") if matched else None)
+                        ),
+                        parsed,
                     )
                     vm_id = vm_id or discovered_vm
                     if access_token:
@@ -664,6 +982,42 @@ class MuseAccountService:
                                 "fetched_at": time.time(),
                             }
                         )
+
+                if req.upsert_existing and matched is None and vm_id:
+                    matched = self.db.get_account_by_vm_id(vm_id)
+
+                if req.upsert_existing and matched is not None:
+                    updated_pub = await self._apply_cookie_update_locked(
+                        matched["id"],
+                        None,
+                        parsed,
+                        access_token=access_token,
+                        discovered_vm=vm_id,
+                        live_checked=need_live,
+                        event_type="BULK_COOKIE_UPDATED",
+                        broadcast=False,
+                    )
+                    updated_count += 1
+                    results.append(
+                        BulkImportRowResult(
+                            index=idx,
+                            account_id=updated_pub.id,
+                            name=updated_pub.name,
+                            ok=True,
+                            status=updated_pub.status,
+                            action="updated",
+                        )
+                    )
+                    continue
+
+                account_id = (
+                    normalize_slug(item.id)
+                    if item.id
+                    else self.db.next_available_slug(req.prefix)
+                )
+                if self.db.get_account(account_id):
+                    raise ValueError(f"Account `{account_id}` already exists.")
+                acc_name = (item.name or account_id).strip()
                 # Stagger initial check across the interval to prevent a 50-account stampede
                 stagger = (idx / max(1, total)) * interval + random.uniform(1.0, 10.0)
                 row = self.db.create_account(
@@ -675,6 +1029,11 @@ class MuseAccountService:
                         "cookies_enc": self.secret_box.encrypt_str(parsed.cookie_header),
                         "cookie_fingerprint": parsed.fingerprint,
                         "cookie_updated_at": now,
+                        "cookies_exp_json": json.dumps(parsed.cookies_exp, separators=(",", ":")),
+                        "cookie_meta_json": json.dumps(cookie_meta_from_parsed(parsed), separators=(",", ":")),
+                        "cookie_rotated_at": None,
+                        "last_onetap_at": now if parsed.has_one_tap else None,
+                        "last_session_check_at": now if need_live else None,
                         "vm_id": vm_id,
                         "node_id": secrets.token_hex(8),
                         "cached_tokens_enc": cached_tokens_enc,
@@ -687,7 +1046,7 @@ class MuseAccountService:
                     account_id,
                     event_type="BULK_IMPORTED",
                     new_status=AccountStatus.NEW.value,
-                    detail=f"cookie_fp={parsed.fingerprint}",
+                    detail=f"cookie_fp={parsed.fingerprint} one_tap={parsed.has_one_tap}",
                 )
                 created_count += 1
                 results.append(
@@ -697,6 +1056,7 @@ class MuseAccountService:
                         name=row["name"],
                         ok=True,
                         status=AccountStatus(row["status"]),
+                        action="created",
                     )
                 )
             except RateLimitError as rl_exc:
@@ -731,12 +1091,15 @@ class MuseAccountService:
                     )
                 )
 
-        if created_count:
-            await self.broker.publish("accounts_reloaded", {"created": created_count})
+        if created_count or updated_count:
+            await self.broker.publish(
+                "accounts_reloaded", {"created": created_count, "updated": updated_count}
+            )
             await self.broker.publish("system_updated", self.get_system_status().model_dump())
 
         return BulkImportResult(
             created_count=created_count,
+            updated_count=updated_count,
             failed_count=failed_count,
             results=results,
         )
@@ -778,6 +1141,54 @@ class MuseAccountService:
         timeout: float | None = None,
     ) -> tuple[str, str | None, str | None, bool]:
         """Return (access_token, hatch_token, vm_id, used_cached_access_token)."""
+        account_id = row["id"]
+        rt = self._runtime(account_id)
+        now = time.time()
+
+        cur_cookies_str = row.get("_decrypted_cookies") or cookies
+        try:
+            parsed_init = parse_cookies(cur_cookies_str)
+            cookies_map = dict(parsed_init.cookies)
+        except CookieParseError:
+            cookies_map = {}
+        cookies_exp: dict[str, int] = {
+            str(k): int(float(v))
+            for k, v in _safe_json_dict(row.get("cookies_exp_json")).items()
+            if _opt_pos_float(v) is not None
+        }
+
+        harvested: list[str] = []
+        session_checked = False
+        cookies_dirty = False
+
+        def _sink(items: list[str]) -> None:
+            harvested.extend(items)
+
+        def _flush_harvest(*, persist: bool = False) -> None:
+            nonlocal cur_cookies_str, cookies_dirty
+            if harvested:
+                if apply_set_cookie_headers(
+                    cookies_map, cookies_exp, harvested, ignore_deletions=True
+                ):
+                    cookies_dirty = True
+                    if cookies_map.get(SESS_COOKIE):
+                        cur_cookies_str = finalize_cookie_dict(
+                            cookies_map, cookies_exp
+                        ).cookie_header
+                harvested.clear()
+            if persist and (cookies_dirty or session_checked):
+                if cookies_dirty and cookies_map.get(SESS_COOKIE):
+                    new_parsed = finalize_cookie_dict(cookies_map, cookies_exp)
+                    cur_cookies_str = self._persist_cookie_jar(
+                        row,
+                        new_parsed,
+                        session_checked=session_checked,
+                    )
+                    cookies_dirty = False
+                elif session_checked:
+                    self.db.update_account(account_id, {"last_session_check_at": time.time()})
+                    row["last_session_check_at"] = time.time()
+
         cached = None if force_refresh else self._load_cached_tokens(row)
         vm_id = target_vm_id if target_vm_id is not None else row.get("vm_id")
         access_token = cached.get("access_token") if cached else None
@@ -787,79 +1198,215 @@ class MuseAccountService:
             access_token = None
             hatch_token = None
 
+        # 1) Proactive Native One-Tap silent renewal (5d age / <15d sess / <30d one-tap)
+        last_mint = row.get("last_onetap_at") or row.get("cookie_updated_at")
+        if (
+            hasattr(self.client, "renew_one_tap")
+            and now >= rt.onetap_backoff_until
+            and needs_one_tap_renewal(cookies_map, cookies_exp, last_mint_at=last_mint, now=now)
+        ):
+            try:
+                ot_res = await self._run_io(
+                    self.client.renew_one_tap, dict(cookies_map), dict(cookies_exp), timeout
+                )
+                new_parsed = ot_res["parsed"]
+                cur_cookies_str = self._persist_cookie_jar(
+                    row,
+                    new_parsed,
+                    one_tap_renewed=True,
+                    event_type="ONETAP_RENEWED",
+                    event_detail=f"mode=proactive fp={new_parsed.fingerprint}",
+                )
+                cookies_map = dict(new_parsed.cookies)
+                cookies_exp = dict(new_parsed.cookies_exp)
+                access_token = None
+                hatch_token = None
+            except Exception as ot_exc:
+                rt.onetap_backoff_until = time.time() + ONETAP_PROACTIVE_RETRY_SEC
+                logger.warning(
+                    "Proactive One-Tap renewal skipped for %s: %s",
+                    account_id,
+                    sanitize_error(str(ot_exc)),
+                )
+                self.db.append_event(
+                    account_id,
+                    event_type="ONETAP_WARN",
+                    old_status=row.get("status"),
+                    new_status=row.get("status"),
+                    detail=f"proactive failed: {sanitize_error(str(ot_exc), max_len=140)}",
+                )
+
+        reactive_attempted = False
+
+        async def _try_reactive_onetap(reason: str) -> bool:
+            nonlocal reactive_attempted, cur_cookies_str, cookies_map, cookies_exp, access_token, hatch_token
+            if reactive_attempted or not hasattr(self.client, "renew_one_tap"):
+                return False
+            if not cookies_map.get(ONE_TAP_COOKIE) or time.time() < rt.onetap_backoff_until:
+                return False
+            reactive_attempted = True
+            try:
+                ot_res = await self._run_io(
+                    self.client.renew_one_tap, dict(cookies_map), dict(cookies_exp), timeout
+                )
+            except OneTapRenewalError as ot_exc:
+                rt.onetap_backoff_until = time.time() + ONETAP_REACTIVE_COOLDOWN_SEC
+                self.db.append_event(
+                    account_id,
+                    event_type="ONETAP_FAILED",
+                    old_status=row.get("status"),
+                    new_status=row.get("status"),
+                    detail=f"reactive ({reason}): {sanitize_error(str(ot_exc), max_len=140)}",
+                )
+                return False
+            # Propagate transient/rate-limit errors so proxy hiccups don't mark account expired.
+            new_parsed = ot_res["parsed"]
+            cur_cookies_str = self._persist_cookie_jar(
+                row,
+                new_parsed,
+                one_tap_renewed=True,
+                event_type="ONETAP_RENEWED",
+                event_detail=f"mode=reactive_401 trigger={reason} fp={new_parsed.fingerprint}",
+            )
+            cookies_map = dict(new_parsed.cookies)
+            cookies_exp = dict(new_parsed.cookies_exp)
+            access_token = None
+            hatch_token = None
+            return True
+
         used_cached_access_token = bool(access_token)
         updated_cache = False
-        if not access_token:
-            if timeout is not None:
-                access_token = await self._run_io(
-                    self.client.fetch_access_token, cookies, timeout
-                )
-            else:
-                access_token = await self._run_io(self.client.fetch_access_token, cookies)
-            used_cached_access_token = False
-            updated_cache = True
 
-        if not vm_id:
-            if timeout is not None:
-                info = await self._run_io(
-                    self.client.fetch_session_info, cookies, timeout
-                )
-            else:
-                info = await self._run_io(self.client.fetch_session_info, cookies)
-            vm_id = info["vm_id"]
-            if target_vm_id is None:
-                self.db.update_account(row["id"], {"vm_id": vm_id})
-            updated_cache = True
-
-        if need_hatch and not hatch_token:
-            try:
-                if timeout is not None:
-                    hatch_token = await self._run_io(
-                        self.client.fetch_hatch_token, cookies, access_token, vm_id, timeout
-                    )
-                else:
-                    hatch_token = await self._run_io(
-                        self.client.fetch_hatch_token, cookies, access_token, vm_id
-                    )
-            except BearerRejectedError as exc:
-                if not used_cached_access_token:
-                    raise TransientGatewayError(
-                        f"hatch/token rejected freshly issued Bearer token: {exc}"
-                    ) from exc
-                # Cached Bearer access_token may have been revoked early: verify real cookie once
-                self.db.update_account(row["id"], {"cached_tokens_enc": None})
-                if timeout is not None:
-                    access_token = await self._run_io(
-                        self.client.fetch_access_token, cookies, timeout
-                    )
-                else:
-                    access_token = await self._run_io(self.client.fetch_access_token, cookies)
-                used_cached_access_token = False
+        try:
+            if not access_token:
                 try:
-                    if timeout is not None:
-                        hatch_token = await self._run_io(
-                            self.client.fetch_hatch_token, cookies, access_token, vm_id, timeout
-                        )
-                    else:
-                        hatch_token = await self._run_io(
-                            self.client.fetch_hatch_token, cookies, access_token, vm_id
-                        )
-                except BearerRejectedError as retry_exc:
-                    raise TransientGatewayError(
-                        f"hatch/token rejected refreshed Bearer token: {retry_exc}"
-                    ) from retry_exc
-            updated_cache = True
+                    access_token = await self._call_fetch_access_token(
+                        cur_cookies_str, timeout, cookie_sink=_sink
+                    )
+                except CookieExpiredError:
+                    if not await _try_reactive_onetap("auth/check"):
+                        raise
+                    access_token = await self._call_fetch_access_token(
+                        cur_cookies_str, timeout, cookie_sink=_sink
+                    )
+                _flush_harvest(persist=False)
+                used_cached_access_token = False
+                updated_cache = True
 
-        if updated_cache and (target_vm_id is None or target_vm_id == row.get("vm_id")):
-            enc = self.secret_box.encrypt_json(
-                {
-                    "access_token": access_token,
-                    "hatch_token": hatch_token,
-                    "vm_id": vm_id,
-                    "fetched_at": time.time(),
-                }
+            need_periodic_session = (
+                bool(vm_id)
+                and target_vm_id is None
+                and not used_cached_access_token
+                and bool(getattr(self.client, "supports_cookie_harvest", False))
+                and (time.time() - float(row.get("last_session_check_at") or 0) >= SESSION_REFRESH_INTERVAL_SEC)
             )
-            self.db.update_account(row["id"], {"cached_tokens_enc": enc})
+
+            if not vm_id:
+                try:
+                    info = await self._call_fetch_session_info(
+                        cur_cookies_str, timeout, cookie_sink=_sink
+                    )
+                except CookieExpiredError:
+                    if not await _try_reactive_onetap("api/session"):
+                        raise
+                    info = await self._call_fetch_session_info(
+                        cur_cookies_str, timeout, cookie_sink=_sink
+                    )
+                finally:
+                    _flush_harvest(persist=False)
+                session_checked = True
+                vm_id = info["vm_id"]
+                if target_vm_id is None:
+                    self.db.update_account(account_id, {"vm_id": vm_id})
+                    row["vm_id"] = vm_id
+                updated_cache = True
+            elif need_periodic_session:
+                try:
+                    info = await self._call_fetch_session_info(
+                        cur_cookies_str, timeout, cookie_sink=_sink
+                    )
+                    session_checked = True
+                    new_vm = info.get("vm_id")
+                    if new_vm and new_vm != vm_id:
+                        vm_id = new_vm
+                        self.db.update_account(account_id, {"vm_id": vm_id})
+                        row["vm_id"] = vm_id
+                        updated_cache = True
+                except VmSleepingError:
+                    # Keep known vm_id; harvested Set-Cookie still persisted in finally!
+                    session_checked = True
+                except CookieExpiredError:
+                    if await _try_reactive_onetap("api/session_periodic"):
+                        try:
+                            info = await self._call_fetch_session_info(
+                                cur_cookies_str, timeout, cookie_sink=_sink
+                            )
+                            session_checked = True
+                            if info.get("vm_id") and info["vm_id"] != vm_id:
+                                vm_id = info["vm_id"]
+                                self.db.update_account(account_id, {"vm_id": vm_id})
+                                row["vm_id"] = vm_id
+                            access_token = await self._call_fetch_access_token(
+                                cur_cookies_str, timeout, cookie_sink=_sink
+                            )
+                            hatch_token = None
+                            updated_cache = True
+                        except VmSleepingError:
+                            session_checked = True
+                    else:
+                        raise
+                except (RateLimitError, TransientGatewayError):
+                    pass
+                finally:
+                    _flush_harvest(persist=False)
+
+            if need_hatch and not hatch_token:
+                try:
+                    hatch_token = await self._call_fetch_hatch_token(
+                        cur_cookies_str, access_token, vm_id, timeout, cookie_sink=_sink
+                    )
+                except BearerRejectedError as exc:
+                    if not used_cached_access_token:
+                        raise TransientGatewayError(
+                            f"hatch/token rejected freshly issued Bearer token: {exc}"
+                        ) from exc
+                    # Cached Bearer access_token may have been revoked early: verify real cookie once
+                    self.db.update_account(account_id, {"cached_tokens_enc": None})
+                    try:
+                        access_token = await self._call_fetch_access_token(
+                            cur_cookies_str, timeout, cookie_sink=_sink
+                        )
+                    except CookieExpiredError:
+                        if not await _try_reactive_onetap("auth/check_retry"):
+                            raise
+                        access_token = await self._call_fetch_access_token(
+                            cur_cookies_str, timeout, cookie_sink=_sink
+                        )
+                    _flush_harvest(persist=False)
+                    used_cached_access_token = False
+                    try:
+                        hatch_token = await self._call_fetch_hatch_token(
+                            cur_cookies_str, access_token, vm_id, timeout, cookie_sink=_sink
+                        )
+                    except BearerRejectedError as retry_exc:
+                        raise TransientGatewayError(
+                            f"hatch/token rejected refreshed Bearer token: {retry_exc}"
+                        ) from retry_exc
+                _flush_harvest(persist=False)
+                updated_cache = True
+
+            if updated_cache and (target_vm_id is None or target_vm_id == row.get("vm_id")):
+                enc = self.secret_box.encrypt_json(
+                    {
+                        "access_token": access_token,
+                        "hatch_token": hatch_token,
+                        "vm_id": vm_id,
+                        "fetched_at": time.time(),
+                    }
+                )
+                self.db.update_account(account_id, {"cached_tokens_enc": enc})
+        finally:
+            _flush_harvest(persist=True)
 
         return access_token, hatch_token, vm_id, used_cached_access_token
 
@@ -872,17 +1419,41 @@ class MuseAccountService:
         used_cached_access_token: bool,
         retry_count: int = 0,
         timeout: float | None = None,
+        row: dict[str, Any] | None = None,
     ) -> str:
         """Call wake_vm, refreshing a stale cached Bearer token once before blaming cookie."""
+        harvested: list[str] = []
+
+        def _sink(items: list[str]) -> None:
+            harvested.extend(items)
+
+        def _persist_harvest() -> None:
+            if not harvested or row is None:
+                harvested.clear()
+                return
+            cur_str = row.get("_decrypted_cookies") or cookies
+            try:
+                p = parse_cookies(cur_str)
+            except CookieParseError:
+                harvested.clear()
+                return
+            ck = dict(p.cookies)
+            ce = {
+                str(k): int(float(v))
+                for k, v in _safe_json_dict(row.get("cookies_exp_json")).items()
+                if _opt_pos_float(v) is not None
+            }
+            changed = apply_set_cookie_headers(ck, ce, harvested, ignore_deletions=True)
+            harvested.clear()
+            if changed and ck.get(SESS_COOKIE):
+                self._persist_cookie_jar(row, finalize_cookie_dict(ck, ce))
+
+        cur_cookies = (row.get("_decrypted_cookies") if row is not None else None) or cookies
         try:
-            if timeout is not None:
-                await self._run_io(
-                    self.client.wake_vm, cookies, access_token, vm_id, retry_count, timeout
-                )
-            else:
-                await self._run_io(
-                    self.client.wake_vm, cookies, access_token, vm_id, retry_count
-                )
+            await self._call_wake_vm(
+                cur_cookies, access_token, vm_id, retry_count, timeout, cookie_sink=_sink
+            )
+            _persist_harvest()
             self._account_last_wake_mono[account_id] = time.monotonic()
             return access_token
         except BearerRejectedError as exc:
@@ -891,12 +1462,11 @@ class MuseAccountService:
                     f"wake_vm rejected freshly issued Bearer token: {exc}"
                 ) from exc
             self.db.update_account(account_id, {"cached_tokens_enc": None})
-            if timeout is not None:
-                fresh_token = await self._run_io(
-                    self.client.fetch_access_token, cookies, timeout
-                )
-            else:
-                fresh_token = await self._run_io(self.client.fetch_access_token, cookies)
+            fresh_token = await self._call_fetch_access_token(
+                cur_cookies, timeout, cookie_sink=_sink
+            )
+            _persist_harvest()
+            cur_cookies = (row.get("_decrypted_cookies") if row is not None else None) or cur_cookies
             enc = self.secret_box.encrypt_json(
                 {
                     "access_token": fresh_token,
@@ -907,14 +1477,10 @@ class MuseAccountService:
             )
             self.db.update_account(account_id, {"cached_tokens_enc": enc})
             try:
-                if timeout is not None:
-                    await self._run_io(
-                        self.client.wake_vm, cookies, fresh_token, vm_id, retry_count, timeout
-                    )
-                else:
-                    await self._run_io(
-                        self.client.wake_vm, cookies, fresh_token, vm_id, retry_count
-                    )
+                await self._call_wake_vm(
+                    cur_cookies, fresh_token, vm_id, retry_count, timeout, cookie_sink=_sink
+                )
+                _persist_harvest()
             except BearerRejectedError as retry_exc:
                 raise TransientGatewayError(
                     f"wake_vm rejected refreshed Bearer token: {retry_exc}"
@@ -997,6 +1563,8 @@ class MuseAccountService:
                     access_token, hatch_token, vm_id, used_cached = await self._resolve_tokens(
                         row, cookies, force_refresh=False, need_hatch=not force_wake
                     )
+                    expected_fp = row["cookie_fingerprint"]
+                    cookies = row.get("_decrypted_cookies") or cookies
                     assert vm_id is not None
 
                     if force_wake:
@@ -1007,11 +1575,16 @@ class MuseAccountService:
                             access_token,
                             used_cached,
                             retry_count=row["waking_attempts"],
+                            row=row,
                         )
+                        expected_fp = row["cookie_fingerprint"]
+                        cookies = row.get("_decrypted_cookies") or cookies
                         if not hatch_token:
                             access_token, hatch_token, vm_id, used_cached = await self._resolve_tokens(
                                 row, cookies, force_refresh=False, need_hatch=True
                             )
+                            expected_fp = row["cookie_fingerprint"]
+                            cookies = row.get("_decrypted_cookies") or cookies
                         assert hatch_token is not None
                         try:
                             probe_res = await self._run_io(
@@ -1054,6 +1627,8 @@ class MuseAccountService:
                                 access_token, hatch_token, vm_id, used_cached = await self._resolve_tokens(
                                     row, cookies, force_refresh=True, need_hatch=True
                                 )
+                                expected_fp = row["cookie_fingerprint"]
+                                cookies = row.get("_decrypted_cookies") or cookies
                                 assert hatch_token is not None
                                 probe_res = await self._run_io(
                                     self.client.probe_gateway,
@@ -1137,12 +1712,15 @@ class MuseAccountService:
                     return self._to_public(updated)
 
                 except CookieExpiredError as exc:
+                    expected_fp = row["cookie_fingerprint"]
                     latency_ms = int((time.monotonic() - started) * 1000)
                     return await self._handle_cookie_expired(
                         row, old_status, expected_fp, exc, latency_ms
                     )
 
                 except VmSleepingError as exc:
+                    expected_fp = row["cookie_fingerprint"]
+                    cookies = row.get("_decrypted_cookies") or cookies
                     latency_ms = int((time.monotonic() - started) * 1000)
                     fresh_row = self.db.get_account(account_id) or row
                     if fresh_row["cookie_fingerprint"] != expected_fp:
@@ -1187,18 +1765,21 @@ class MuseAccountService:
                     )
 
                 except RateLimitError as exc:
+                    expected_fp = row["cookie_fingerprint"]
                     latency_ms = int((time.monotonic() - started) * 1000)
                     return await self._handle_rate_limit(
                         row, old_status, expected_fp, exc, latency_ms, cb_permit=cb_permit
                     )
 
                 except TransientGatewayError as exc:
+                    expected_fp = row["cookie_fingerprint"]
                     latency_ms = int((time.monotonic() - started) * 1000)
                     return await self._handle_transient_error(
                         row, old_status, expected_fp, exc, latency_ms, cb_permit=cb_permit
                     )
 
                 except Exception as exc:
+                    expected_fp = row["cookie_fingerprint"]
                     latency_ms = int((time.monotonic() - started) * 1000)
                     return await self._handle_transient_error(
                         row,

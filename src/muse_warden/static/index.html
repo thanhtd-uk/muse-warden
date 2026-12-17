@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>muse-warden</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
   <script defer src="/static/vendor/alpine.min.js"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </head>
 <body x-data="wardenApp()" x-cloak>
   <div class="container">
@@ -27,6 +27,7 @@
         <button @click="openTestCall(null)">Test Call</button>
         <button class="primary" @click="openAdd()">+ Add Account</button>
         <button @click="openBulk()">Bulk Import</button>
+        <button @click="showExtensionModal = true">Extension</button>
         <template x-if="!system.wake_all.running">
           <button @click="startWakeAll()" :disabled="accounts.length === 0">Wake All</button>
         </template>
@@ -102,8 +103,15 @@
               </td>
               <td class="mono" x-text="acc.vm_id || '—'"></td>
               <td>
-                <div class="mono" x-text="acc.cookie_fingerprint"></div>
-                <div class="muted" x-text="fmtRel(acc.cookie_updated_at)"></div>
+                <div class="fp-row" :title="fmtCookieTooltip(acc)">
+                  <span class="mono" x-text="acc.cookie_fingerprint"></span>
+                  <span class="pill-mini pill-onetap" x-show="acc.one_tap_ready">One-Tap</span>
+                  <span class="pill-mini pill-sessonly" x-show="!acc.one_tap_ready">Sess only</span>
+                </div>
+                <div class="muted" :title="fmtCookieTooltip(acc)">
+                  <span x-text="fmtRel(acc.cookie_updated_at)"></span>
+                  <span x-show="acc.cookie_rotated_at" x-text="' · auto ' + fmtRel(acc.cookie_rotated_at)"></span>
+                </div>
               </td>
               <td>
                 <div x-text="fmtTime(acc.last_alive_at)"></div>
@@ -182,11 +190,13 @@
       <h2>Bulk Import Accounts</h2>
       <div class="error-box" x-show="bulkError" x-text="bulkError"></div>
       <div class="ok-box" x-show="bulkResult">
-        Created: <strong x-text="bulkResult?.created_count"></strong>, Failed: <strong x-text="bulkResult?.failed_count"></strong>
+        Created: <strong x-text="bulkResult?.created_count || 0"></strong>,
+        Updated: <strong x-text="bulkResult?.updated_count || 0"></strong>,
+        Failed: <strong x-text="bulkResult?.failed_count || 0"></strong>
       </div>
       <div class="field">
-        <label>One account per line: <code>Name | cookies</code> or just <code>cookies</code> / bare <code>hatch_sess</code> (auto-slug acc-01, acc-02...)</label>
-        <textarea rows="7" x-model="bulkForm.raw_lines" placeholder="Muse 01 | hatch_sess=...&#10;8c0d3199-..."></textarea>
+        <label>One account per line: Extension JSON, <code>Name | cookies</code>, or bare <code>hatch_sess</code> (auto-slug acc-01...)</label>
+        <textarea rows="7" x-model="bulkForm.raw_lines" placeholder='{"cookies":{"hatch_sess":"...","__Host-hatch_one_tap":"..."},"expires":{...}}&#10;Muse 01 | hatch_sess=...'></textarea>
       </div>
       <div class="field">
         <label>Auto-slug Prefix</label>
@@ -196,6 +206,10 @@
         <label>Wake Interval Override (seconds, optional)</label>
         <input type="number" x-model="bulkForm.wake_interval_sec" min="60" placeholder="600" />
       </div>
+      <label class="checkbox-row">
+        <input type="checkbox" x-model="bulkForm.upsert_existing" />
+        <span>Smart Upsert: Tự nhận diện &amp; cập nhật cookie acc cũ nếu trùng VM ID / Slug / Tên (hồi sinh nhanh acc COOKIE_EXPIRED)</span>
+      </label>
       <label class="checkbox-row">
         <input type="checkbox" x-model="bulkForm.validate_live" />
         <span>Run live auth/check for every row during import (slower)</span>
@@ -749,6 +763,27 @@
         <audio x-ref="callRemoteAudio" autoplay playsinline></audio>
       </div>
     </aside>
+  </div>
+
+  <!-- Extension Helper Modal -->
+  <div class="modal-backdrop" x-show="showExtensionModal" @click.self="showExtensionModal = false">
+    <div class="modal" style="max-width:560px;">
+      <h2>Muse Warden Cookie Helper (Chrome / Edge MV3)</h2>
+      <p class="muted">
+        Extension chạy <strong>100% offline</strong> (không gọi mạng, không vướng Cloudflare Access).
+        Đọc trọn bộ <code>HttpOnly</code> cookie của <code>muse.ai</code> (gồm <code>hatch_sess</code> + <code>__Host-hatch_one_tap</code> 90 ngày + <code>expires</code> thật) từ cửa sổ Ẩn danh để <code>muse-warden</code> tự gia hạn ngầm liên tục.
+      </p>
+      <ol class="ext-steps">
+        <li>Tải file <code>muse-warden-extension.zip</code> bên dưới và giải nén ra một thư mục cố định.</li>
+        <li>Mở <code>chrome://extensions/</code> (hoặc <code>edge://extensions/</code>) → bật <strong>Developer mode</strong> → chọn <strong>Load unpacked</strong>.</li>
+        <li>Bấm <strong>Details</strong> của extension → bật <strong>Allow in Incognito (Cho phép ở chế độ ẩn danh)</strong>.</li>
+        <li>Bật VPN US → đăng nhập từng acc ở cửa sổ Ẩn danh (chọn <strong>Save Login / One-Tap</strong> nếu hỏi) → bấm <code>Alt+Shift+M</code> → <strong>+ Hàng đợi &amp; Đóng</strong>. Xong thì tắt VPN → bấm <strong>Copy &amp; Xóa</strong> → dán 1 lần vào <strong>Bulk Import (Smart Upsert)</strong>.</li>
+      </ol>
+      <div class="modal-footer">
+        <button @click="showExtensionModal = false">Close</button>
+        <a class="btn primary" href="/api/extension.zip" download="muse-warden-extension.zip">Download Extension (.zip)</a>
+      </div>
+    </div>
   </div>
 
   <div class="toast" x-show="toastMsg" x-text="toastMsg"></div>

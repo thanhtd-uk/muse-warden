@@ -18,6 +18,7 @@ class AccountRuntime:
     """Per-account runtime coordination & Phase 2 Warm Window slot."""
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    onetap_backoff_until: float = 0.0
     # Phase 2 Warm Window placeholders (unused in v1)
     _active_gw: Any = None
     _warm_until: float = 0.0

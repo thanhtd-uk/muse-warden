@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import io
 import logging
 from pathlib import Path
 from typing import Any
+import zipfile
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -75,6 +77,7 @@ from .sse import EventBroker
 from .voice_protocol import VoiceProtocolError
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_EXTENSION_DIR = Path(__file__).resolve().parent / "extension"
 logger = logging.getLogger("muse_warden.api")
 
 
@@ -129,6 +132,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        service.startup_backfill_cookie_meta()
         service.startup_recover_test_chats()
         service.startup_recover_test_calls()
         if enable_scheduler:
@@ -188,6 +192,25 @@ def create_app(
     @app.get("/api/system", response_model=SystemStatusPublic)
     async def get_system() -> SystemStatusPublic:
         return service.get_system_status()
+
+    @app.get("/api/extension.zip")
+    async def download_extension_zip() -> Response:
+        if not _EXTENSION_DIR.is_dir():
+            raise HTTPException(status_code=404, detail="Extension bundle not found")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(_EXTENSION_DIR.rglob("*")):
+                if file_path.is_file():
+                    arcname = f"muse-warden-extension/{file_path.relative_to(_EXTENSION_DIR).as_posix()}"
+                    zf.write(file_path, arcname=arcname)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="muse-warden-extension.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/api/accounts", response_model=list[AccountPublic])
     async def list_accounts() -> list[AccountPublic]:

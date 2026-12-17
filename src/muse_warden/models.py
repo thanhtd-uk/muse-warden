@@ -63,6 +63,7 @@ class BulkImportRequest(BaseModel):
     items: list[BulkImportItem] | None = None
     prefix: str = Field(default="acc-", min_length=1, max_length=24)
     validate_live: bool = False
+    upsert_existing: bool = False
     wake_interval_sec: int | None = Field(default=None, ge=60, le=86400)
 
 
@@ -72,11 +73,13 @@ class BulkImportRowResult(BaseModel):
     name: str | None = None
     ok: bool
     status: AccountStatus | None = None
+    action: Literal["created", "updated"] | None = None
     error: str | None = None
 
 
 class BulkImportResult(BaseModel):
     created_count: int
+    updated_count: int = 0
     failed_count: int
     results: list[BulkImportRowResult]
 
@@ -90,6 +93,13 @@ class AccountPublic(BaseModel):
     enabled: bool
     cookie_fingerprint: str
     cookie_updated_at: float
+    cookie_rotated_at: float | None = None
+    last_onetap_at: float | None = None
+    cookie_count: int = 1
+    one_tap_ready: bool = False
+    sess_expires_at: float | None = None
+    onetap_expires_at: float | None = None
+    vml_expires_at: float | None = None
     vm_id: str | None
     status: AccountStatus
     effective_interval_sec: int

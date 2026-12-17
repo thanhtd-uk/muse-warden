@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muse Warden Cookie Helper</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div>
+        <h1>Muse Warden Helper</h1>
+        <div class="sub">Offline Cookie &amp; One-Tap Extractor · Không đụng Cloudflare Access</div>
+      </div>
+      <span id="winBadge" class="pill pill-muted">Checking…</span>
+    </header>
+
+    <section class="panel">
+      <div class="section-title">Trạng thái phiên muse.ai hiện tại</div>
+      <div id="cookieChips" class="chips"></div>
+      <div id="statusBox" class="status-box">Đang kiểm tra cookie của cửa sổ hiện tại…</div>
+
+      <div class="field">
+        <label for="labelInput">Tên gợi nhớ / Slug (tùy chọn — bỏ trống nếu cập nhật acc cũ theo VM ID)</label>
+        <input id="labelInput" type="text" placeholder="vd: grko15 (hoặc để trống)" autocomplete="off" />
+      </div>
+
+      <label class="check-row">
+        <input id="autoCloseCheck" type="checkbox" checked />
+        <span>Tự đóng cửa sổ Ẩn danh sau khi lấy cookie (chuẩn SOP, không Log Out)</span>
+      </label>
+
+      <div class="btn-row">
+        <button id="btnCopyOne" class="btn primary" disabled>Copy Cookie &amp; Đóng</button>
+        <button id="btnQueueOne" class="btn" disabled>+ Hàng đợi &amp; Đóng</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="queue-hdr">
+        <div class="section-title">Hàng đợi Bulk Import (<span id="queueCount">0</span> acc)</div>
+        <button id="btnClearQueue" class="btn sm danger" disabled>Xóa sạch</button>
+      </div>
+      <div id="queueEmpty" class="muted empty-hint">
+        Chưa có acc nào trong hàng đợi. Khi bật VPN US, bạn có thể đăng nhập lần lượt nhiều acc Ẩn danh rồi bấm <strong>+ Hàng đợi</strong>, sau đó tắt VPN và bấm <strong>Copy tất cả</strong> dán vào Bulk Import của muse-warden.
+      </div>
+      <ul id="queueList" class="queue-list"></ul>
+      <div class="btn-row">
+        <button id="btnCopyQueue" class="btn primary" disabled>Copy tất cả (0 dòng)</button>
+        <button id="btnCopyAndClear" class="btn" disabled>Copy &amp; Xóa</button>
+      </div>
+    </section>
+
+    <footer class="foot">
+      Extension chạy <strong>100% offline</strong> (chỉ đọc cookie <code>muse.ai</code> bằng <code>chrome.cookies</code>, không gửi mạng). Phím tắt: <code>Alt+Shift+M</code>.
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

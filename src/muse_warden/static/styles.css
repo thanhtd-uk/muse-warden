@@ -980,3 +980,56 @@ button.ghost-btn:hover {
   margin-top: 2px;
   word-break: break-word;
 }
+
+.fp-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill-mini {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+}
+
+.pill-onetap {
+  background: #23863626;
+  border-color: #3fb95066;
+  color: #56d364;
+}
+
+.pill-sessonly {
+  background: #9e6a0322;
+  border-color: #d2992255;
+  color: #e3b341;
+}
+
+a.btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+a.btn.primary {
+  background: #1f6feb;
+  border-color: #388bfd;
+  color: #fff;
+}
+
+a.btn.primary:hover {
+  background: #388bfd;
+}
+
+.ext-steps {
+  margin: 10px 0 14px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}

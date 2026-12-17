@@ -172,10 +172,12 @@ document.addEventListener("alpine:init", () => {
     addBusy: false,
 
     showBulkModal: false,
-    bulkForm: { raw_lines: "", prefix: "acc-", validate_live: false, wake_interval_sec: "" },
+    bulkForm: { raw_lines: "", prefix: "acc-", validate_live: false, upsert_existing: true, wake_interval_sec: "" },
     bulkResult: null,
     bulkError: "",
     bulkBusy: false,
+
+    showExtensionModal: false,
 
     showCookieModal: false,
     cookieTarget: null,
@@ -323,6 +325,22 @@ document.addEventListener("alpine:init", () => {
       return hrs >= 0 ? `in ${hrs}h` : `${-hrs}h ago`;
     },
 
+    fmtCookieTooltip(acc) {
+      const parts = [`Cookies: ${acc.cookie_count || 1}`];
+      if (acc.one_tap_ready) {
+        parts.push(
+          acc.onetap_expires_at
+            ? `One-Tap ready (exp ${this.fmtRel(acc.onetap_expires_at)})`
+            : "One-Tap 90d ready (auto-renewal enabled)"
+        );
+      } else {
+        parts.push("Sess only (missing __Host-hatch_one_tap — import full cookies via Extension for 30-90d auto-renewal)");
+      }
+      if (acc.sess_expires_at) parts.push(`hatch_sess exp ${this.fmtRel(acc.sess_expires_at)}`);
+      if (acc.cookie_rotated_at) parts.push(`Last auto-renew: ${this.fmtRel(acc.cookie_rotated_at)}`);
+      return parts.join(" · ");
+    },
+
     openAdd() {
       this.addForm = { id: "", name: "", cookies: "", vm_id: "", wake_interval_sec: "", notes: "", skip_live_check: false };
       this.addError = "";
@@ -353,7 +371,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     openBulk() {
-      this.bulkForm = { raw_lines: "", prefix: "acc-", validate_live: false, wake_interval_sec: "" };
+      this.bulkForm = { raw_lines: "", prefix: "acc-", validate_live: false, upsert_existing: true, wake_interval_sec: "" };
       this.bulkResult = null;
       this.bulkError = "";
       this.showBulkModal = true;
@@ -383,6 +401,7 @@ document.addEventListener("alpine:init", () => {
           raw_lines: this.bulkForm.raw_lines,
           prefix: this.bulkForm.prefix.trim() || "acc-",
           validate_live: this.bulkForm.validate_live,
+          upsert_existing: Boolean(this.bulkForm.upsert_existing),
           wake_interval_sec: this.bulkForm.wake_interval_sec ? Number(this.bulkForm.wake_interval_sec) : null,
         };
         const res = await this.api("/api/accounts/bulk", { method: "POST", body: JSON.stringify(body) });
@@ -394,7 +413,9 @@ document.addEventListener("alpine:init", () => {
           this.bulkForm.raw_lines = res.results.filter((r) => !r.ok).map((r) => rows[r.index]).join("\n");
         }
         await this.refreshAll();
-        this.toast(`Imported ${res.created_count} accounts (${res.failed_count} failed)`);
+        this.toast(
+          `Created ${res.created_count}, Updated ${res.updated_count || 0} (${res.failed_count} failed)`
+        );
       } catch (err) {
         this.bulkError = err.message;
       } finally {
